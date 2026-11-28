@@ -1,2 +1,85 @@
-# spendwise
+# SpendWise
 
+**Version:** `v2.1.0` · **Live Demo:** https://spendwise-production-krishna09.up.railway.app
+
+SpendWise is a security-hardened personal finance web app for tracking **Indian Rupee (`₹` / INR)** income, expenses, and budgets. All money values are stored in SQLite as exact integer **paise** (eliminating floating-point drift) and synced across devices behind server-side sessions and CSRF protection.
+
+---
+
+## Features
+
+- **Ledger Design System (`v2.1.0`):** Automatic light and dark theme via `prefers-color-scheme`, tabular numerals (`Intl.NumberFormat('en-IN')`), Indian currency-note category swatches, accessible focus outlines, and reduced-motion support.
+- **Auth & Quick Setup:** Clean single-card login/registration swap with blur validation, accessible password visibility toggles, 4-step INR onboarding wizard, and duplicate-safe legacy `spendwise_v2` import with explicit non-INR review.
+- **Read-Only Overview Dashboard:** Current-period 4-tile KPI strip (`Balance`, `Income`, `Spent`, `Left` / `Over by`), daily spending pace headline, ruler budget bar with a `Today` elapsed-time marker, 5 newest period transactions linking to **Transactions**, and top-6 category bars.
+- **Transactions, Budgets & Reports:** Full CRUD via slide-over/bottom-sheet drawer, parameterized SQL search (`q`, type, category, date range, sorting, LIKE wildcard escaping), overall & per-category limits, period charts (Weekly / Monthly / Yearly), and CSV export.
+
+---
+
+## Tech Stack
+
+- **Backend:** Node.js (`>=22.5.0`), Express (`^4.21.2`), `node:sqlite` (`DatabaseSync`), `express-session` backed by SQLite, `bcryptjs` (`SALT_ROUNDS = 12`)
+- **Frontend:** Zero-build HTML/CSS/vanilla JS (`public/index.html`, `public/app.js`)
+- **Testing:** Built-in `node --test` integration & security suite (`test/api.test.js`)
+
+---
+
+## Security & Data Integrity
+
+- **Exact Paise Storage:** All limits, balances, and transactions are validated and persisted as integer paise (`MAX_PAISE = 1e12`), rejecting >2 decimal places.
+- **Strict CSP & Safe DOM Rendering:** `script-src 'self'` with zero inline `<script>` tags or `on*` handlers; UI updates exclusively via `document.createElement` / `textContent` / `replaceChildren` (no `innerHTML`).
+- **Session & CSRF Controls:** `HttpOnly`, `SameSite=Strict`, environment-aware `Secure` cookies (`sw.sid`), CSRF tokens held in JS memory and validated via `crypto.timingSafeEqual`.
+- **SQL & Input Hardening:** Parameterized SQLite queries, strict identifier allowlists for sorting, text sanitization stripping HTML tags/control characters, prototype-key guards, and rate limiting on `/api` and `/api/auth/*`.
+
+---
+
+## Local Setup
+
+Requires **Node.js `>=22.5.0`**.
+
+```bash
+npm install
+npm start
+```
+
+Open `http://localhost:3000`.
+
+### Scripts
+
+| Command | Purpose |
+| :--- | :--- |
+| `npm start` | Start Express + SQLite server on `PORT` (default `3000`) |
+| `npm run dev` | Start server with `node --watch` for development |
+| `npm test` | Run API, migration, paise math, and security tests (`test/api.test.js`) |
+
+---
+
+## Environment Variables
+
+See `.env.example` for defaults:
+
+| Variable | Description |
+| :--- | :--- |
+| `PORT` | HTTP listen port (default `3000`; Railway injects automatically) |
+| `NODE_ENV` | Set to `production` to enable strict HTTPS enforcement and secure cookies |
+| `SESSION_SECRET` | Random secret (`>= 32` chars); auto-generated into `.session-secret` in `DATA_DIR` if omitted |
+| `TRUST_PROXY` | Set to `1` behind a single reverse proxy (such as Railway) |
+| `DATA_DIR` | Directory for `spendwise.db` and `.session-secret` (defaults to `RAILWAY_VOLUME_MOUNT_PATH` or project root) |
+| `DB_PATH` | Optional explicit path to the SQLite database file |
+
+---
+
+## Deployment (Docker & Railway)
+
+- Built with `Dockerfile` (`node:24-alpine`) and `entrypoint.sh` (ensures volume directory permissions before dropping privileges to `node`).
+- Healthcheck endpoint: `GET /health` returns `{ "ok": true }` (exempt from HTTPS redirect for internal platform probes).
+- Mount a persistent volume at `/data` on Railway; `RAILWAY_VOLUME_MOUNT_PATH` keeps `/data/spendwise.db` intact across deploys and UI updates.
+
+---
+
+## Changelog
+
+### `v2.1.0`
+- Redesigned Login and Overview UI in `public/index.html` and `public/app.js` with light/dark `prefers-color-scheme` tokens, currency-note category swatches, a daily spending pace ruler with `Today` marker, right slide-over / mobile bottom-sheet transaction drawer, skeleton loading states, and updated error/accessibility behavior.
+
+### `v2.0.0`
+- Initial INR-only SQLite + Express architecture, strict CSP frontend, CSRF & session hardening, Docker/Railway setup, and security test suite.
