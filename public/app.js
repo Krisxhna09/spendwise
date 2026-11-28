@@ -4,15 +4,21 @@
 const MAX_PAISE = 1_000_000_000_000; // ₹1,000 crore
 const IN_NUMBER_FMT = new Intl.NumberFormat('en-IN');
 
-const CAT_COLORS = [
-  '#6c8ef5', '#34c97a', '#f5a623', '#f05454', '#9b6cf5',
-  '#0dcaf0', '#fd7e14', '#20c997', '#e83e8c', '#6ea8fe',
+// Category colours borrowed from Indian currency notes
+const NOTE_PALETTE = [
+  '#d99a3d', '#3f9ccb', '#8a8f98', '#a97fd0',
+  '#d0577e', '#4fae80', '#9a7450', '#9aa0a6',
 ];
-const CAT_EMOJI = {
-  'Food & Dining': '🍽️', 'Groceries': '🛒', 'Transport': '🚗', 'Shopping': '🛍️',
-  'Bills & Utilities': '⚡', 'Utilities': '⚡', 'Rent & Housing': '🏠', 'Rent/Housing': '🏠',
-  'Health': '💊', 'Entertainment': '🎬', 'Travel': '✈️', 'Education': '📚', 'Other': '📌',
-};
+const NOTE_COLOR_MATCHERS = [
+  [/^food\b/i, '#d99a3d'],
+  [/^transport\b/i, '#3f9ccb'],
+  [/^rent\b/i, '#8a8f98'],
+  [/^(?:bills|utilities)\b/i, '#a97fd0'],
+  [/^shopping\b/i, '#d0577e'],
+  [/^health\b/i, '#4fae80'],
+  [/^education\b/i, '#9a7450'],
+  [/^other\b/i, '#9aa0a6'],
+];
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -44,15 +50,18 @@ function parseRupeesToPaise(input, opts = {}) {
 }
 
 /**
- * Format integer paise as Indian Rupees: e.g. 12500050 -> "₹1,25,000.50".
+ * Format integer paise as Indian Rupees: e.g. 12500050 -> "₹1,25,000.50", 12500000 -> "₹1,25,000".
  */
 function formatINR(paise) {
   const n = Number.isFinite(paise) ? Math.trunc(paise) : 0;
   const sign = n < 0 ? '-' : '';
   const abs = Math.abs(n);
   const rupees = Math.floor(abs / 100);
-  const p = String(abs % 100).padStart(2, '0');
-  return `${sign}₹${IN_NUMBER_FMT.format(rupees)}.${p}`;
+  const remPaise = abs % 100;
+  const formattedRupees = IN_NUMBER_FMT.format(rupees);
+  return remPaise === 0
+    ? `${sign}₹${formattedRupees}`
+    : `${sign}₹${formattedRupees}.${String(remPaise).padStart(2, '0')}`;
 }
 
 /**
@@ -90,11 +99,10 @@ function resetStateObj() {
     catObjs: [],
     transactions: [],
     filteredTx: null,
+    fetchErrors: { settings: null, categories: null, transactions: null },
   };
 }
 
-let dashPeriod = null;
-let dashOffset = 0;
 let rptPeriod = null;
 let rptOffset = 0;
 let txFilterType = 'all';
@@ -152,11 +160,20 @@ function sanitizeCatBudgetsMap(raw) {
 }
 
 function catColor(cat) {
-  const i = S.catObjs.findIndex(c => c.name.toLowerCase() === String(cat).toLowerCase());
-  return CAT_COLORS[(i < 0 ? 0 : i) % CAT_COLORS.length];
+  const name = String(cat || '').trim();
+  for (const [re, color] of NOTE_COLOR_MATCHERS) {
+    if (re.test(name)) return color;
+  }
+  const i = S.catObjs.findIndex(c => c.name.toLowerCase() === name.toLowerCase());
+  const nonGrey = NOTE_PALETTE.slice(0, 7);
+  return nonGrey[(i < 0 ? name.length : i) % nonGrey.length];
 }
-function catEmoji(cat) {
-  return hasOwn(CAT_EMOJI, String(cat)) ? CAT_EMOJI[String(cat)] : '📝';
+function makeNoteSwatch(cat) {
+  return makeEl('span', {
+    className: 'note-swatch',
+    style: { backgroundColor: catColor(cat) },
+    'aria-hidden': 'true',
+  });
 }
 function todayStr() {
   const d = new Date();
@@ -190,14 +207,23 @@ function txInPeriod(tx, period, offset = 0) {
 function periodLabel(period, offset = 0) {
   const { start, end } = periodRange(period, offset);
   if (period === 'yearly') return String(start.getFullYear());
-  if (period === 'monthly') return start.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
-  const o = { month: 'short', day: 'numeric' };
+  if (period === 'monthly') return start.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+  const o = { day: 'numeric', month: 'short' };
   return `${start.toLocaleDateString('en-IN', o)} – ${end.toLocaleDateString('en-IN', o)}`;
 }
 
 function formatDate(str) {
   if (!str) return '';
   return new Date(str + 'T12:00:00').toLocaleDateString('en-IN', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatShortDate(str) {
+  if (!str) return '';
+  const d = new Date(str + 'T12:00:00');
+  if (d.getFullYear() === new Date().getFullYear()) {
+    return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  }
+  return formatDate(str);
 }
 
 function getPeriodKey(period) {
@@ -218,9 +244,18 @@ function toast(msg, type = 'info', ms = 4500) {
 function setSyncState(mode) {
   const dot = document.getElementById('sync-dot');
   const lbl = document.getElementById('sync-label');
-  if (!dot || !lbl) return;
-  dot.className = 'sync-dot' + (mode === 'syncing' ? ' syncing' : mode === 'error' ? ' error' : '');
-  lbl.textContent = mode === 'syncing' ? 'Syncing…' : mode === 'error' ? 'Sync issue' : 'Synced';
+  const mobLbl = document.getElementById('mobile-sync-label');
+  if (dot) dot.className = 'sync-dot' + (mode === 'syncing' ? ' syncing' : mode === 'error' ? ' error' : '');
+  if (lbl) {
+    lbl.textContent = mode === 'syncing'
+      ? 'Syncing… · ₹ INR'
+      : mode === 'error'
+        ? 'Sync issue · ₹ INR'
+        : 'Synced just now · ₹ INR';
+  }
+  if (mobLbl) {
+    mobLbl.textContent = mode === 'syncing' ? 'Syncing…' : mode === 'error' ? 'Sync issue' : 'Synced';
+  }
 }
 
 // ── API Client ────────────────────────────────────────────────────────────────
@@ -238,17 +273,23 @@ async function api(method, path, body) {
     data = await res.json();
   } catch {
     setSyncState('error');
-    throw new Error('Network error. Please check your connection and try again.');
+    const netErr = new Error('Network error. Please check your connection and try again.');
+    netErr.status = 0;
+    throw netErr;
   }
 
-  if (res.status === 401) {
+  if (res.status === 401 && path !== '/api/auth/login') {
     csrfToken = '';
     S = resetStateObj();
     showAuthScreen();
-    throw new Error('Your session expired. Please log in again.');
+    const authErr = new Error('Your session expired. Please log in again.');
+    authErr.status = 401;
+    throw authErr;
   }
   if (!res.ok) {
-    throw new Error(data.error || `Server error (${res.status})`);
+    const err = new Error(data.error || `Server error (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -268,45 +309,91 @@ async function btnAction(btn, fn) {
 }
 
 // ── Sync User Data from Server ────────────────────────────────────────────────
+function applySettingsResponse(settings) {
+  S.setupDone = settings.setupDone;
+  S.period = settings.period;
+  S.limitPaise = Number(settings.limitPaise);
+  S.balancePaise = Number(settings.balancePaise);
+  S.alertThreshold = settings.alertThreshold;
+  S.notifInApp = settings.notifInApp;
+  S.notifBrowser = settings.notifBrowser;
+  S.alertFired = sanitizeAlertFiredMap(settings.alertFired);
+  S.catBudgetsPaise = sanitizeCatBudgetsMap(settings.catBudgetsPaise);
+  S.needsCurrencyReview = Boolean(settings.needsCurrencyReview);
+  S.legacyCurrency = settings.legacyCurrency || null;
+  S.legacyLimitAmount = settings.legacyLimitAmount || null;
+  S.legacyBalance = settings.legacyBalance || null;
+}
+
 async function loadUserData() {
   setSyncState('syncing');
-  try {
-    const [settings, cats, txs] = await Promise.all([
-      api('GET', '/api/settings'),
-      api('GET', '/api/categories'),
-      api('GET', '/api/transactions'),
-    ]);
-    S.setupDone = settings.setupDone;
-    S.period = settings.period;
-    S.limitPaise = Number(settings.limitPaise);
-    S.balancePaise = Number(settings.balancePaise);
-    S.alertThreshold = settings.alertThreshold;
-    S.notifInApp = settings.notifInApp;
-    S.notifBrowser = settings.notifBrowser;
-    S.alertFired = sanitizeAlertFiredMap(settings.alertFired);
-    S.catBudgetsPaise = sanitizeCatBudgetsMap(settings.catBudgetsPaise);
-    S.needsCurrencyReview = Boolean(settings.needsCurrencyReview);
-    S.legacyCurrency = settings.legacyCurrency || null;
-    S.legacyLimitAmount = settings.legacyLimitAmount || null;
-    S.legacyBalance = settings.legacyBalance || null;
-    S.catObjs = Array.isArray(cats) ? cats : [];
-    S.transactions = Array.isArray(txs) ? txs : [];
-    lastSyncAt = Date.now();
-    setSyncState('ok');
-  } catch (err) {
+  S.fetchErrors = { settings: null, categories: null, transactions: null };
+
+  const [settingsRes, catsRes, txsRes] = await Promise.allSettled([
+    api('GET', '/api/settings'),
+    api('GET', '/api/categories'),
+    api('GET', '/api/transactions'),
+  ]);
+
+  const results = [settingsRes, catsRes, txsRes];
+  const unauthorized = results.find(r => r.status === 'rejected' && r.reason?.status === 401);
+  if (unauthorized) {
     setSyncState('error');
-    throw err;
+    throw unauthorized.reason;
   }
+
+  if (settingsRes.status === 'fulfilled') {
+    applySettingsResponse(settingsRes.value);
+  } else {
+    S.fetchErrors.settings = settingsRes.reason?.message || 'Could not load settings.';
+  }
+
+  if (catsRes.status === 'fulfilled') {
+    S.catObjs = Array.isArray(catsRes.value) ? catsRes.value : [];
+  } else {
+    S.fetchErrors.categories = catsRes.reason?.message || 'Could not load categories.';
+  }
+
+  if (txsRes.status === 'fulfilled') {
+    S.transactions = Array.isArray(txsRes.value) ? txsRes.value : [];
+  } else {
+    S.fetchErrors.transactions = txsRes.reason?.message || 'Could not load transactions.';
+  }
+
+  const allFailed = S.fetchErrors.settings && S.fetchErrors.categories && S.fetchErrors.transactions;
+  const anyFailed = S.fetchErrors.settings || S.fetchErrors.categories || S.fetchErrors.transactions;
+  if (!anyFailed) lastSyncAt = Date.now();
+  setSyncState(anyFailed ? 'error' : 'ok');
+
+  if (allFailed) {
+    throw new Error(S.fetchErrors.settings);
+  }
+}
+
+async function retryDashboardFetch() {
+  if (!S.userId) return;
+  renderDashboardSkeleton();
+  try {
+    await loadUserData();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+  if (S.setupDone) renderMainApp(true);
 }
 
 async function manualSync() {
   if (!S.userId) return;
+  if (currentScreen === 'dashboard') renderDashboardSkeleton();
   try {
     await loadUserData();
-    await loadFilteredTransactions();
+    if (hasActiveTxFilters()) await loadFilteredTransactions();
+    else S.filteredTx = null;
     renderMainApp(true);
-    toast('Synced with server.', 'ok', 2500);
+    if (!S.fetchErrors.settings && !S.fetchErrors.categories && !S.fetchErrors.transactions) {
+      toast('Synced with server.', 'ok', 2500);
+    }
   } catch (e) {
+    if (S.setupDone) renderMainApp(true);
     toast(e.message, 'error');
   }
 }
@@ -319,30 +406,91 @@ document.addEventListener('visibilitychange', () => {
         S.filteredTx = null;
       })
       .then(() => renderMainApp(true))
-      .catch(() => {});
+      .catch(() => renderMainApp(true));
   }
 });
 
-// ── Auth Flows ────────────────────────────────────────────────────────────────
-function showAuthScreen() {
-  document.getElementById('global-loader').style.display = 'none';
-  document.getElementById('auth-screen').style.display = 'flex';
-  document.getElementById('setup-screen').style.display = 'none';
-  document.getElementById('app').style.display = 'none';
-  document.getElementById('alert-banner').replaceChildren();
-  document.getElementById('review-banner').replaceChildren();
+// ── Top-Level Screen Layer Helper (Strict Single <main> Accessibility) ─────────
+function setTopView(activeId) {
+  const views = [
+    ['global-loader', 'flex'],
+    ['auth-screen', 'flex'],
+    ['setup-screen', 'flex'],
+    ['app', 'block'],
+  ];
+  for (const [id, disp] of views) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const isActive = id === activeId;
+    el.hidden = !isActive;
+    el.style.display = isActive ? disp : 'none';
+  }
 }
 
-function switchAuthTab(tab) {
-  const isLogin = tab === 'login';
-  document.getElementById('tab-login').classList.toggle('active', isLogin);
-  document.getElementById('tab-register').classList.toggle('active', !isLogin);
-  document.getElementById('tab-login').setAttribute('aria-selected', String(isLogin));
-  document.getElementById('tab-register').setAttribute('aria-selected', String(!isLogin));
-  document.getElementById('panel-login').classList.toggle('active', isLogin);
-  document.getElementById('panel-register').classList.toggle('active', !isLogin);
+// ── Auth Flows ────────────────────────────────────────────────────────────────
+function setAuthFieldError(inputId, errId, msg) {
+  const inp = document.getElementById(inputId);
+  const errEl = document.getElementById(errId);
+  if (inp) inp.classList.toggle('err', Boolean(msg));
+  if (errEl) {
+    errEl.textContent = msg || '';
+    errEl.classList.toggle('show', Boolean(msg));
+  }
+}
+
+function validateAuthField(inputId) {
+  const val = document.getElementById(inputId)?.value || '';
+  if (inputId === 'login-uid' || inputId === 'reg-uid') {
+    const trimmed = val.trim();
+    return /^[a-zA-Z0-9_]{3,30}$/.test(trimmed)
+      ? ''
+      : 'User ID needs 3–30 letters, numbers or underscores.';
+  }
+  if (inputId === 'login-pw') {
+    if (val.length < 8) return 'Password needs at least 8 characters.';
+    if (val.length > 72) return 'Password needs 8–72 characters.';
+    return '';
+  }
+  if (inputId === 'reg-pw') {
+    if (val.length < 8) return 'Password needs at least 8 characters.';
+    if (val.length > 72 || !/^[a-zA-Z0-9]{8,72}$/.test(val)) {
+      return 'Password needs 8–72 English letters and numbers.';
+    }
+    return '';
+  }
+  return '';
+}
+
+function clearAllAuthErrors() {
+  setAuthFieldError('login-uid', 'login-uid-err', '');
+  setAuthFieldError('login-pw', 'login-pw-err', '');
+  setAuthFieldError('reg-uid', 'reg-uid-err', '');
+  setAuthFieldError('reg-pw', 'reg-pw-err', '');
   document.getElementById('login-err').classList.remove('show');
+  document.getElementById('login-err').textContent = '';
   document.getElementById('reg-err').classList.remove('show');
+  document.getElementById('reg-err').textContent = '';
+}
+
+function switchAuthState(state, moveFocus = false) {
+  const isLogin = state === 'login';
+  const loginSec = document.getElementById('auth-state-login');
+  const regSec = document.getElementById('auth-state-register');
+  loginSec.hidden = !isLogin;
+  loginSec.style.display = isLogin ? 'block' : 'none';
+  regSec.hidden = isLogin;
+  regSec.style.display = isLogin ? 'none' : 'block';
+  clearAllAuthErrors();
+  if (moveFocus) {
+    document.getElementById(isLogin ? 'login-uid' : 'reg-uid')?.focus();
+  }
+}
+
+function showAuthScreen() {
+  switchAuthState('login', false);
+  setTopView('auth-screen');
+  document.getElementById('alert-banner').replaceChildren();
+  document.getElementById('review-banner').replaceChildren();
 }
 
 function togglePw(inputId, btn) {
@@ -350,6 +498,7 @@ function togglePw(inputId, btn) {
   const show = inp.type === 'password';
   inp.type = show ? 'text' : 'password';
   btn.textContent = show ? 'Hide' : 'Show';
+  btn.setAttribute('aria-pressed', String(show));
   btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 }
 
@@ -372,11 +521,9 @@ async function doLogout() {
   } catch {}
   csrfToken = '';
   S = resetStateObj();
-  dashPeriod = null;
-  dashOffset = 0;
   rptPeriod = null;
   rptOffset = 0;
-  ['d-recent', 'd-cats', 'tx-list', 'b-cat-list', 'set-cats-list', 'alert-banner', 'review-banner', 'pie-legend', 'bar-chart', 'rpt-summary'].forEach(id => {
+  ['d-recent', 'd-cats', 'd-budget-hero', 'tx-list', 'b-cat-list', 'set-cats-list', 'alert-banner', 'review-banner', 'pie-legend', 'bar-chart', 'rpt-summary'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.replaceChildren();
   });
@@ -384,8 +531,7 @@ async function doLogout() {
   document.getElementById('login-pw').value = '';
   document.getElementById('reg-uid').value = '';
   document.getElementById('reg-pw').value = '';
-  document.getElementById('login-err').classList.remove('show');
-  document.getElementById('reg-err').classList.remove('show');
+  clearAllAuthErrors();
   showAuthScreen();
 }
 
@@ -506,6 +652,20 @@ function skipImport() {
   }
 }
 
+function makeStatusBadge(mode, text) {
+  const color = mode === 'danger' || mode === 'bad'
+    ? 'var(--bad)'
+    : mode === 'warn'
+      ? 'var(--warn)'
+      : 'var(--ok)';
+  return makeEl(
+    'span',
+    { className: 'status-line-badge' },
+    makeEl('span', { className: 'status-dot', style: { backgroundColor: color }, 'aria-hidden': 'true' }),
+    makeEl('span', { text })
+  );
+}
+
 // ── Deliberate Non-INR Review Flow ────────────────────────────────────────────
 function renderReviewBanner() {
   const banner = document.getElementById('review-banner');
@@ -522,18 +682,18 @@ function renderReviewBanner() {
   if (S.needsCurrencyReview) descParts.push(`budget settings (${S.legacyCurrency || 'previous currency'})`);
   const desc = `${descParts.join(' and ')} were previously recorded in another currency and are excluded from rupee totals until reviewed.`;
 
-  const reviewBtn = makeEl('button', { type: 'button', className: 'alert-link', text: 'Review & confirm in ₹ →' });
+  const reviewBtn = makeEl('button', { type: 'button', className: 'alert-link', text: 'Review & confirm in ₹' });
   reviewBtn.addEventListener('click', openReviewModal);
 
   const item = makeEl(
     'div',
     { className: 'alert-item info', role: 'status' },
-    makeEl('div', { className: 'alert-icon', 'aria-hidden': 'true', text: '₹' }),
+    makeEl('div', { className: 'alert-dot-wrap' }, makeEl('span', { className: 'status-dot', style: { backgroundColor: 'var(--acc)' }, 'aria-hidden': 'true' })),
     makeEl(
       'div',
       { style: { flex: '1', minWidth: '0' } },
-      makeEl('div', { style: { fontWeight: '700', fontSize: '14px', marginBottom: '3px' }, text: 'Review non-INR records before treating as rupees' }),
-      makeEl('div', { style: { fontSize: '13px', lineHeight: '1.5' }, text: desc }),
+      makeEl('div', { style: { fontWeight: '600', fontSize: '14px', marginBottom: '3px' }, text: 'Review non-INR records before treating as rupees' }),
+      makeEl('div', { style: { fontSize: '14px', lineHeight: '1.55' }, text: desc }),
       makeEl('div', { className: 'alert-links' }, reviewBtn)
     )
   );
@@ -581,11 +741,11 @@ function openReviewModal() {
       makeEl(
         'div',
         { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-        makeEl('strong', { text: `Budget settings (${legCur})` }),
-        makeEl('span', { className: 'badge badge-warn', text: 'Needs review' })
+        makeEl('strong', { style: { fontWeight: '600' }, text: `Budget settings (${legCur})` }),
+        makeStatusBadge('warn', 'Needs review')
       ),
       makeEl('div', {
-        style: { fontSize: '12.5px', color: 'var(--muted)' },
+        style: { fontSize: '12px', color: 'var(--mut)' },
         text: `Original values — Limit: ${legLim} ${S.legacyCurrency || ''}, Balance: ${legBal} ${S.legacyCurrency || ''}`,
       }),
       makeEl(
@@ -621,8 +781,8 @@ function openReviewModal() {
       makeEl(
         'div',
         { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-        makeEl('span', null, makeEl('strong', { text: titleLabel }), ` · ${formatDate(t.date)}`),
-        makeEl('span', { className: 'badge badge-warn', text: `${t.originalCurrency || 'Foreign'} ${t.originalAmount || paiseToInputStr(t.amountPaise)}` })
+        makeEl('span', { style: { fontSize: '14px' } }, makeEl('strong', { style: { fontWeight: '600' }, text: titleLabel }), ` · ${formatDate(t.date)}`),
+        makeStatusBadge('warn', `${t.originalCurrency || 'Foreign'} ${t.originalAmount || paiseToInputStr(t.amountPaise)}`)
       ),
       makeEl(
         'div',
@@ -635,7 +795,7 @@ function openReviewModal() {
   });
 
   if (!nodes.length) {
-    wrap.replaceChildren(makeEl('div', { style: { color: 'var(--ok)', fontSize: '14px' }, text: '✓ All records are confirmed in Indian rupees (₹).' }));
+    wrap.replaceChildren(makeEl('div', { style: { color: 'var(--ok)', fontSize: '14px' }, text: 'All records are confirmed in Indian rupees (₹).' }));
   } else {
     wrap.replaceChildren(...nodes);
   }
@@ -711,8 +871,7 @@ function startSetupWizard() {
   document.getElementById('s-balance').value = S.balancePaise ? paiseToInputStr(S.balancePaise) : '';
   document.getElementById('setup-err').classList.remove('show');
   updateSetupUI();
-  document.getElementById('global-loader').style.display = 'none';
-  document.getElementById('setup-screen').style.display = 'flex';
+  setTopView('setup-screen');
 }
 
 function updateSetupUI() {
@@ -728,7 +887,7 @@ function updateSetupUI() {
   document.getElementById(`setup-${setupStep}`).classList.add('active');
   document.getElementById('s-back').style.visibility = setupStep > 1 ? 'visible' : 'hidden';
   document.getElementById('s-skip').style.display = setupStep === SETUP_TOTAL ? 'inline-flex' : 'none';
-  document.getElementById('s-next').textContent = setupStep === SETUP_TOTAL ? 'Finish setup →' : 'Continue →';
+  document.getElementById('s-next').textContent = setupStep === SETUP_TOTAL ? 'Finish setup' : 'Continue';
   document.getElementById('setup-err').classList.remove('show');
 }
 
@@ -908,12 +1067,9 @@ async function finishSetup(skippedLast) {
 
 // ── Main App Render & Navigation ──────────────────────────────────────────────
 function renderMainApp(skipAlerts = false) {
-  document.getElementById('global-loader').style.display = 'none';
-  document.getElementById('auth-screen').style.display = 'none';
-  document.getElementById('setup-screen').style.display = 'none';
-  document.getElementById('app').style.display = 'block';
+  setTopView('app');
 
-  document.getElementById('sidebar-user').textContent = `User: ${S.userId}`;
+  document.getElementById('sidebar-user').textContent = S.userId || '—';
   document.getElementById('set-user-id').textContent = S.userId || '';
   document.getElementById('set-import-row').style.display = hasUnimportedLocalData(true) ? 'flex' : 'none';
 
@@ -934,8 +1090,11 @@ function renderMainApp(skipAlerts = false) {
 let currentScreen = 'dashboard';
 function showScreen(name) {
   currentScreen = name;
-  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
-  document.getElementById(`screen-${name}`).classList.add('active');
+  document.querySelectorAll('.screen').forEach(s => {
+    const isTarget = s.id === `screen-${name}`;
+    s.classList.toggle('active', isTarget);
+    s.hidden = !isTarget;
+  });
 
   document.querySelectorAll('.nav-item, .bnav-item').forEach(el => {
     const active = el.dataset.screen === name;
@@ -944,178 +1103,291 @@ function showScreen(name) {
     else el.removeAttribute('aria-current');
   });
 
-  const titles = {
-    dashboard: 'Dashboard',
-    transactions: 'Transactions',
-    budgets: 'Budgets',
-    reports: 'Reports',
-    settings: 'Settings',
-  };
-  document.getElementById('topbar-title').textContent = hasOwn(titles, name) ? titles[name] : name;
-
   if (name === 'reports') renderReports();
   if (name === 'budgets') renderBudgets();
   if (name === 'settings') syncSettingsUI();
   if (name === 'transactions') renderTransactions();
 }
 
-// ── Dashboard (Exact Paise Calculations) ──────────────────────────────────────
-function setPeriodView(p) {
-  dashPeriod = p;
-  dashOffset = 0;
-  updateDashboard();
-}
-
-function shiftDashOffset(delta) {
-  dashOffset = delta === 0 ? 0 : dashOffset + delta;
-  updateDashboard();
-}
-
+// ── Dashboard (Overview — Current Period, Read-Only, Exact Paise) ─────────────
 function confirmedInrTx() {
   return S.transactions.filter(t => !t.needsCurrencyReview);
 }
 
+function makeInlineRetry(message) {
+  const retryBtn = makeEl('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: 'Try again' });
+  retryBtn.addEventListener('click', retryDashboardFetch);
+  return makeEl(
+    'div',
+    { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', padding: '12px 0' } },
+    makeEl('span', { style: { fontSize: '14px', color: 'var(--mut)' }, text: message }),
+    retryBtn
+  );
+}
+
+function renderDashboardSkeleton() {
+  document.getElementById('d-period-subtitle').textContent = 'Loading…';
+  ['d-balance', 'd-income', 'd-expenses', 'd-remaining'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.replaceChildren(makeEl('div', { className: 'skel', style: { height: '28px', width: '75%' } }));
+  });
+  document.getElementById('d-budget-hero').replaceChildren(
+    makeEl('div', { className: 'skel', style: { height: '34px', width: '58%', marginBottom: '10px' } }),
+    makeEl('div', { className: 'skel', style: { height: '34px', width: '38%', marginBottom: '26px' } }),
+    makeEl('div', { className: 'skel', style: { height: '12px', width: '100%', marginBottom: '12px' } }),
+    makeEl('div', { className: 'skel', style: { height: '16px', width: '48%' } })
+  );
+  const rowSkels = () => [1, 2, 3].map(() => makeEl('div', {
+    className: 'skel',
+    style: { height: '40px', width: '100%', marginBottom: '10px' },
+  }));
+  document.getElementById('d-recent').replaceChildren(...rowSkels());
+  document.getElementById('d-cats').replaceChildren(...rowSkels());
+}
+
+function computePeriodPace(period) {
+  const { start, end } = periodRange(period, 0);
+  const now = new Date();
+  const toUtcDay = d => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  const totalDays = Math.max(1, Math.round((toUtcDay(end) - toUtcDay(start)) / 86400000) + 1);
+  const elapsedRaw = Math.round((toUtcDay(now) - toUtcDay(start)) / 86400000) + 1;
+  const elapsedDays = Math.min(Math.max(elapsedRaw, 1), totalDays);
+  const daysLeft = Math.max(totalDays - elapsedDays, 1);
+  const elapsedRatio = elapsedDays / totalDays;
+  return { totalDays, elapsedDays, daysLeft, elapsedRatio, elapsedPct: Math.round(elapsedRatio * 100) };
+}
+
 function updateDashboard() {
   if (!S.userId) return;
-  const period = dashPeriod || S.period;
-  document.querySelectorAll('[data-vp]').forEach(b => b.classList.toggle('active', b.dataset.vp === period));
-  document.getElementById('period-label').textContent = periodLabel(period, dashOffset);
+  const period = S.period || 'monthly';
+  document.getElementById('d-period-subtitle').textContent = `${periodLabel(period, 0)} · read-only snapshot`;
+
+  const hasSettingsErr = Boolean(S.fetchErrors?.settings);
+  const hasTxErr = Boolean(S.fetchErrors?.transactions);
 
   const inrTx = confirmedInrTx();
-  const periodTx = inrTx.filter(t => txInPeriod(t, period, dashOffset));
+  const periodTx = inrTx.filter(t => txInPeriod(t, period, 0));
   const incomePaise = periodTx.filter(t => t.type === 'income').reduce((a, t) => a + t.amountPaise, 0);
   const expensesPaise = periodTx.filter(t => t.type === 'expense').reduce((a, t) => a + t.amountPaise, 0);
 
   const totalIncPaise = inrTx.filter(t => t.type === 'income').reduce((a, t) => a + t.amountPaise, 0);
   const totalExpPaise = inrTx.filter(t => t.type === 'expense').reduce((a, t) => a + t.amountPaise, 0);
   const balancePaise = (S.balancePaise || 0) + totalIncPaise - totalExpPaise;
-  const remainingPaise = S.limitPaise - expensesPaise;
+  const hasLimit = Number.isFinite(S.limitPaise) && S.limitPaise > 0;
+  const remainingPaise = hasLimit ? S.limitPaise - expensesPaise : 0;
 
-  document.getElementById('d-balance').textContent = formatINR(balancePaise);
-  document.getElementById('d-income').textContent = formatINR(incomePaise);
-  document.getElementById('d-expenses').textContent = formatINR(expensesPaise);
-  document.getElementById('d-income-sub').textContent = periodLabel(period, dashOffset);
-  document.getElementById('d-expenses-sub').textContent = periodLabel(period, dashOffset);
+  document.getElementById('d-balance').textContent = (hasTxErr || hasSettingsErr) ? '—' : formatINR(balancePaise);
+  document.getElementById('d-income').textContent = hasTxErr ? '—' : formatINR(incomePaise);
+  document.getElementById('d-expenses').textContent = hasTxErr ? '—' : formatINR(expensesPaise);
 
   const remTitle = document.getElementById('d-rem-title');
   const remVal = document.getElementById('d-remaining');
-  const remSub = document.getElementById('d-rem-sub');
-  if (remainingPaise >= 0) {
-    remTitle.textContent = 'Remaining budget';
+  if (hasTxErr || hasSettingsErr || !hasLimit) {
+    remTitle.textContent = 'Left';
+    remVal.textContent = '—';
+    remVal.style.color = 'var(--ink)';
+  } else if (remainingPaise >= 0) {
+    remTitle.textContent = 'Left';
     remVal.textContent = formatINR(remainingPaise);
-    remVal.style.color = 'var(--ok)';
-    remSub.textContent = `of ${formatINR(S.limitPaise)} limit`;
+    remVal.style.color = 'var(--ink)';
   } else {
-    remTitle.textContent = 'Over budget by';
+    remTitle.textContent = 'Over by';
     remVal.textContent = formatINR(Math.abs(remainingPaise));
-    remVal.style.color = 'var(--danger)';
-    remSub.textContent = `Limit was ${formatINR(S.limitPaise)}`;
+    remVal.style.color = 'var(--bad)';
   }
 
-  const rawPct = S.limitPaise > 0 ? (expensesPaise / S.limitPaise) * 100 : 0;
-  const barPct = Math.min(rawPct, 100);
-  const bar = document.getElementById('d-progress');
-  bar.style.width = barPct + '%';
-  bar.className = 'progress-bar' + (rawPct > 100 ? ' danger' : rawPct >= S.alertThreshold ? ' warn' : '');
-  document.getElementById('d-progress-wrap').setAttribute('aria-valuenow', String(Math.round(barPct)));
-
-  let statusText, statusClass, statusIcon;
-  if (rawPct > 100) {
-    statusText = 'Over budget';
-    statusClass = 'danger';
-    statusIcon = '!';
-  } else if (rawPct >= S.alertThreshold) {
-    statusText = 'Near your limit';
-    statusClass = 'warn';
-    statusIcon = '▲';
-  } else {
-    statusText = 'On track';
-    statusClass = 'ok';
-    statusIcon = '✓';
-  }
-
-  const periodMatchNote = period !== S.period ? ` (your budget limit is ${S.period})` : '';
-  document.getElementById('d-status-text').textContent = `${statusIcon} ${statusText}`;
-  document.getElementById('d-status-text').style.color = `var(--${statusClass})`;
-  document.getElementById('d-status-meta').textContent = `${rawPct.toFixed(0)}% of ${formatINR(S.limitPaise)} used · ${periodLabel(period, dashOffset)}${periodMatchNote}`;
-  document.getElementById('d-status-badge').replaceChildren(
-    makeEl('span', { className: `badge badge-${statusClass}`, text: `${statusIcon} ${statusText}` })
-  );
-  document.getElementById('d-spent-lbl').textContent = `Spent: ${formatINR(expensesPaise)}`;
-  document.getElementById('d-limit-lbl').textContent = `Limit: ${formatINR(S.limitPaise)} (${remainingPaise >= 0 ? formatINR(remainingPaise) + ' left' : formatINR(Math.abs(remainingPaise)) + ' over'})`;
-
-  // Recent transactions
-  const recent = [...S.transactions].sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 5);
-  const rEl = document.getElementById('d-recent');
-  if (!recent.length) {
-    const addBtn = makeEl('button', { type: 'button', className: 'btn btn-primary btn-sm', text: '+ Add transaction' });
-    addBtn.addEventListener('click', openAddTransaction);
-    rEl.replaceChildren(makeEl(
-      'div',
-      { className: 'empty-state', style: { padding: '20px 8px' } },
-      makeEl('div', { className: 'empty-icon', text: '📋' }),
-      makeEl('div', { className: 'empty-title', text: 'No rupee transactions yet' }),
-      makeEl('div', { className: 'empty-sub', text: 'Record your first income or expense in ₹ (for example, ₹250.50).' }),
-      addBtn
+  // Hero sentence + ruler budget bar
+  const heroEl = document.getElementById('d-budget-hero');
+  if (hasSettingsErr || hasTxErr) {
+    heroEl.replaceChildren(makeInlineRetry(
+      hasSettingsErr ? 'Couldn\'t load your budget settings.' : 'Couldn\'t load period spending totals.'
     ));
+  } else if (!hasLimit) {
+    const setLimitBtn = makeEl('button', { type: 'button', className: 'auth-link-btn', text: 'Set limit' });
+    setLimitBtn.addEventListener('click', () => {
+      showScreen('settings');
+      setTimeout(() => document.getElementById('set-limit')?.focus(), 50);
+    });
+    heroEl.replaceChildren(
+      makeEl('div', { className: 'hero-sentence', style: { marginBottom: '8px' }, text: 'Set a spending limit to see your daily pace.' }),
+      setLimitBtn
+    );
   } else {
-    rEl.replaceChildren(...recent.map(t => {
-      const amountNode = t.needsCurrencyReview
-        ? makeEl('span', { className: 'badge badge-warn', text: `${t.originalCurrency || 'Review'} ${t.originalAmount || paiseToInputStr(t.amountPaise)}` })
-        : makeEl('div', { className: `tx-amount num ${t.type}`, text: `${t.type === 'expense' ? '−' : '+'}${formatINR(t.amountPaise)}` });
-
-      const row = makeEl(
+    const { daysLeft, elapsedRatio, elapsedPct } = computePeriodPace(period);
+    let sentenceNode;
+    if (remainingPaise >= 0) {
+      const perDayPaise = Math.floor(remainingPaise / daysLeft);
+      sentenceNode = makeEl(
         'div',
-        { className: 'tx-row', role: 'button', tabindex: '0' },
-        makeEl('div', { className: 'tx-icon', style: { background: `${catColor(t.category)}22` }, text: catEmoji(t.category) }),
-        makeEl(
-          'div',
-          { className: 'tx-info' },
-          makeEl('div', { className: 'tx-name', text: t.note || t.category }),
-          makeEl('div', { className: 'tx-meta', text: `${formatDate(t.date)} · ${t.category}${t.needsCurrencyReview ? ' · Needs INR review' : ''}` })
-        ),
-        amountNode
+        { className: 'hero-sentence' },
+        'You can spend ',
+        makeEl('strong', { className: 'num', text: `${formatINR(perDayPaise)} a day` }),
+        ' for ',
+        makeEl('strong', { className: 'num', text: `${daysLeft} more ${daysLeft === 1 ? 'day' : 'days'}` }),
+        '.'
       );
-      row.addEventListener('click', () => openEditTx(t.id));
-      row.addEventListener('keydown', e => {
-        if (e.key === 'Enter') openEditTx(t.id);
-      });
-      return row;
-    }));
+    } else {
+      sentenceNode = makeEl(
+        'div',
+        { className: 'hero-sentence' },
+        "You're ",
+        makeEl('strong', { className: 'num', text: `${formatINR(Math.abs(remainingPaise))} past your limit` }),
+        '.'
+      );
+    }
+
+    const rawPct = (expensesPaise / S.limitPaise) * 100;
+    const fillPct = Math.min(rawPct, 100);
+    const markerPct = elapsedRatio * 100;
+
+    let statusLabel, statusColor, fillClass;
+    if (rawPct >= 100) {
+      statusLabel = 'Over budget';
+      statusColor = 'var(--bad)';
+      fillClass = 'bad';
+    } else if (rawPct >= S.alertThreshold) {
+      statusLabel = 'Near your limit';
+      statusColor = 'var(--warn)';
+      fillClass = 'warn';
+    } else {
+      statusLabel = 'On track';
+      statusColor = 'var(--ok)';
+      fillClass = '';
+    }
+
+    const fillEl = makeEl('div', {
+      className: `budget-bar-fill${fillClass ? ' ' + fillClass : ''}`,
+      style: { width: '0%' },
+    });
+    const trackEl = makeEl(
+      'div',
+      {
+        className: 'budget-bar-track',
+        role: 'img',
+        'aria-label': `${Math.round(rawPct)}% of budget spent, ${elapsedPct}% of period elapsed`,
+      },
+      fillEl
+    );
+
+    const markerStyle = markerPct >= 99 ? { right: '0' } : { left: `${markerPct}%` };
+    const labelStyle = markerPct < 10
+      ? { left: '0' }
+      : markerPct > 90
+        ? { right: '0' }
+        : { left: `${markerPct}%`, transform: 'translateX(-50%)' };
+
+    const barWrap = makeEl(
+      'div',
+      { className: 'budget-bar-wrap' },
+      makeEl('div', { className: 'pace-marker-label', style: labelStyle, text: 'Today' }),
+      trackEl,
+      makeEl('div', { className: 'pace-marker', style: markerStyle, 'aria-hidden': 'true' })
+    );
+
+    const statusRow = makeEl(
+      'div',
+      { className: 'budget-status-row' },
+      makeEl('span', { className: 'num', text: `${formatINR(expensesPaise)} of ${formatINR(S.limitPaise)} spent` }),
+      makeEl(
+        'span',
+        { className: 'status-line-badge' },
+        makeEl('span', { className: 'status-dot', style: { backgroundColor: statusColor }, 'aria-hidden': 'true' }),
+        makeEl('span', { text: statusLabel })
+      )
+    );
+
+    const captionEl = makeEl('div', {
+      className: 'budget-caption',
+      text: `The marker shows how far through the period you are (${elapsedPct}% elapsed).`,
+    });
+
+    heroEl.replaceChildren(sentenceNode, barWrap, statusRow, captionEl);
+    requestAnimationFrame(() => {
+      fillEl.style.width = `${fillPct}%`;
+    });
   }
 
-  // Category breakdown (exact integer paise)
-  const catMap = Object.create(null);
-  periodTx.filter(t => t.type === 'expense').forEach(t => {
-    const key = String(t.category || 'Other');
-    catMap[key] = (catMap[key] || 0) + t.amountPaise;
-  });
-  const entries = Object.entries(catMap).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  const cEl = document.getElementById('d-cats');
-  if (!entries.length) {
-    cEl.replaceChildren(makeEl('div', {
-      style: { color: 'var(--muted)', fontSize: '13.5px', padding: '24px 0', textAlign: 'center' },
-      text: 'No expenses recorded in this period.',
-    }));
+  // Recent transactions (5 newest in current period, read-only links to Transactions)
+  const rEl = document.getElementById('d-recent');
+  if (hasTxErr) {
+    rEl.replaceChildren(makeInlineRetry('Couldn\'t load recent transactions.'));
   } else {
-    cEl.replaceChildren(...entries.map(([cat, amtPaise]) => {
-      const p = expensesPaise > 0 ? Math.round((amtPaise / expensesPaise) * 100) : 0;
-      return makeEl(
-        'div',
-        { className: 'cat-row' },
-        makeEl(
+    const periodAllTx = S.transactions.filter(t => txInPeriod(t, period, 0));
+    const recent = [...periodAllTx].sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 5);
+    if (!recent.length) {
+      rEl.replaceChildren(makeEl('div', {
+        style: { color: 'var(--mut)', fontSize: '14px', padding: '18px 0' },
+        text: 'Nothing yet. Add your first transaction.',
+      }));
+    } else {
+      rEl.replaceChildren(...recent.map(t => {
+        const amountNode = t.needsCurrencyReview
+          ? makeEl('div', { className: 'tx-amount num', style: { color: 'var(--warn)' }, text: 'Needs review' })
+          : makeEl('div', {
+              className: `tx-amount num ${t.type}`,
+              text: `${t.type === 'expense' ? '−' : '+'}${formatINR(t.amountPaise)}`,
+            });
+
+        const row = makeEl(
+          'button',
+          { type: 'button', className: 'dash-tx-row' },
+          makeNoteSwatch(t.category),
+          makeEl(
+            'div',
+            { className: 'tx-info' },
+            makeEl('div', { className: 'tx-name', text: t.note || t.category }),
+            makeEl('div', { className: 'tx-meta', text: `${t.category} · ${formatShortDate(t.date)}${t.needsCurrencyReview ? ' · Review required' : ''}` })
+          ),
+          amountNode
+        );
+        row.addEventListener('click', () => showScreen('transactions'));
+        return row;
+      }));
+    }
+  }
+
+  // Where it went (Top 6 expense categories this period, scaled to largest category)
+  const cEl = document.getElementById('d-cats');
+  if (hasTxErr) {
+    cEl.replaceChildren(makeInlineRetry('Couldn\'t load spending categories.'));
+  } else {
+    const catMap = Object.create(null);
+    periodTx.filter(t => t.type === 'expense').forEach(t => {
+      const key = String(t.category || 'Other');
+      catMap[key] = (catMap[key] || 0) + t.amountPaise;
+    });
+    const entries = Object.entries(catMap).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    if (!entries.length) {
+      cEl.replaceChildren(makeEl('div', {
+        style: { color: 'var(--mut)', fontSize: '14px', padding: '18px 0' },
+        text: 'No spending yet this period.',
+      }));
+    } else {
+      const maxCatPaise = entries[0][1];
+      cEl.replaceChildren(...entries.map(([cat, amtPaise]) => {
+        const barPct = maxCatPaise > 0 ? Math.round((amtPaise / maxCatPaise) * 100) : 0;
+        return makeEl(
           'div',
-          { style: { display: 'flex', justifyContent: 'space-between', marginBottom: '5px', fontSize: '13px', gap: '8px' } },
-          makeEl('span', { style: { fontWeight: '600', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: `${catEmoji(cat)} ${cat}` }),
-          makeEl('span', { className: 'num', style: { color: 'var(--muted)', flexShrink: '0' }, text: `${formatINR(amtPaise)} · ${p}%` })
-        ),
-        makeEl(
-          'div',
-          { className: 'progress-wrap', style: { height: '7px' } },
-          makeEl('div', { className: 'progress-bar', style: { width: `${p}%`, background: catColor(cat) } })
-        )
-      );
-    }));
+          { className: 'cat-row' },
+          makeEl(
+            'div',
+            { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', fontSize: '14px', gap: '8px' } },
+            makeEl(
+              'span',
+              { style: { display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: '0', fontWeight: '500' } },
+              makeNoteSwatch(cat),
+              makeEl('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: cat })
+            ),
+            makeEl('span', { className: 'num', style: { color: 'var(--ink)', fontWeight: '500', flexShrink: '0' }, text: formatINR(amtPaise) })
+          ),
+          makeEl(
+            'div',
+            { className: 'cat-bar-track' },
+            makeEl('div', { className: 'cat-bar-fill', style: { width: `${barPct}%`, backgroundColor: catColor(cat) } })
+          )
+        );
+      }));
+    }
   }
 }
 
@@ -1220,7 +1492,6 @@ function renderTransactions() {
       el.replaceChildren(makeEl(
         'div',
         { className: 'empty-state' },
-        makeEl('div', { className: 'empty-icon', text: '🔍' }),
         makeEl('div', { className: 'empty-title', text: 'No matching transactions' }),
         makeEl('div', { className: 'empty-sub', text: 'Try adjusting your search or date/category filters.' }),
         clearBtn
@@ -1231,7 +1502,6 @@ function renderTransactions() {
       el.replaceChildren(makeEl(
         'div',
         { className: 'empty-state' },
-        makeEl('div', { className: 'empty-icon', text: '₹' }),
         makeEl('div', { className: 'empty-title', text: 'No rupee transactions yet' }),
         makeEl('div', { className: 'empty-sub', text: 'Add an income or expense entry in rupees and paise (for example, ₹250.50).' }),
         addBtn
@@ -1259,7 +1529,7 @@ function renderTransactions() {
   const fragment = document.createDocumentFragment();
   keys.forEach(date => {
     fragment.appendChild(makeEl('div', {
-      style: { margin: '12px 0 6px', fontSize: '11px', fontWeight: '700', letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--muted)' },
+      style: { margin: '14px 0 6px', fontSize: '12px', fontWeight: '600', color: 'var(--mut)' },
       text: formatDate(date),
     }));
     grouped[date].forEach(t => fragment.appendChild(renderTxRowNode(t)));
@@ -1269,16 +1539,16 @@ function renderTransactions() {
 
 function renderTxRowNode(t) {
   const amtNode = t.needsCurrencyReview
-    ? makeEl('span', { className: 'badge badge-warn', text: `Needs review (${t.originalCurrency || ''} ${t.originalAmount || paiseToInputStr(t.amountPaise)})` })
+    ? makeStatusBadge('warn', `Needs review (${t.originalCurrency || ''} ${t.originalAmount || paiseToInputStr(t.amountPaise)})`)
     : makeEl('div', { className: `tx-amount num ${t.type}`, text: `${t.type === 'expense' ? '−' : '+'}${formatINR(t.amountPaise)}` });
 
-  const editBtn = makeEl('button', { type: 'button', className: 'btn btn-icon', 'aria-label': 'Edit transaction', title: 'Edit', text: '✏️' });
+  const editBtn = makeEl('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-label': 'Edit transaction', text: 'Edit' });
   editBtn.addEventListener('click', e => {
     e.stopPropagation();
     openEditTx(t.id);
   });
 
-  const delBtn = makeEl('button', { type: 'button', className: 'btn btn-icon', 'aria-label': 'Delete transaction', title: 'Delete', text: '🗑️' });
+  const delBtn = makeEl('button', { type: 'button', className: 'btn btn-icon', 'aria-label': 'Delete transaction', title: 'Delete', text: '✕' });
   delBtn.addEventListener('click', e => {
     e.stopPropagation();
     askDeleteTx(t.id);
@@ -1287,7 +1557,7 @@ function renderTxRowNode(t) {
   const row = makeEl(
     'div',
     { className: `tx-list-item${t.needsCurrencyReview ? ' needs-review' : ''}`, role: 'button', tabindex: '0' },
-    makeEl('div', { className: 'tx-icon', style: { background: `${catColor(t.category)}22` }, text: catEmoji(t.category) }),
+    makeNoteSwatch(t.category),
     makeEl(
       'div',
       { className: 'tx-info' },
@@ -1303,7 +1573,10 @@ function renderTxRowNode(t) {
   );
   row.addEventListener('click', () => openEditTx(t.id));
   row.addEventListener('keydown', e => {
-    if (e.key === 'Enter') openEditTx(t.id);
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openEditTx(t.id);
+    }
   });
   return row;
 }
@@ -1358,12 +1631,11 @@ function openEditTx(id) {
   if (t.needsCurrencyReview) {
     notice.style.display = 'flex';
     notice.replaceChildren(
-      makeEl('span', { text: '⚠️' }),
       makeEl(
         'span',
         null,
         'Originally saved in ',
-        makeEl('strong', { text: t.originalCurrency || 'another currency' }),
+        makeEl('strong', { style: { fontWeight: '600' }, text: t.originalCurrency || 'another currency' }),
         ` (${t.originalAmount || paiseToInputStr(t.amountPaise)}). Confirm or update the rupee (₹) amount below before saving.`
       )
     );
@@ -1479,11 +1751,10 @@ function renderBudgets() {
   bar.style.width = barPct + '%';
   bar.className = 'progress-bar' + (rawPct > 100 ? ' danger' : rawPct >= S.alertThreshold ? ' warn' : '');
 
-  const sc = rawPct > 100 ? 'danger' : rawPct >= S.alertThreshold ? 'warn' : 'ok';
-  const si = rawPct > 100 ? '!' : rawPct >= S.alertThreshold ? '▲' : '✓';
-  const st = rawPct > 100 ? 'Over budget' : rawPct >= S.alertThreshold ? 'Near limit' : 'On track';
+  const sc = rawPct >= 100 ? 'danger' : rawPct >= S.alertThreshold ? 'warn' : 'ok';
+  const st = rawPct >= 100 ? 'Over budget' : rawPct >= S.alertThreshold ? 'Near your limit' : 'On track';
   document.getElementById('b-badge').replaceChildren(
-    makeEl('span', { className: `badge badge-${sc}`, text: `${si} ${st} (${rawPct.toFixed(0)}%)` })
+    makeStatusBadge(sc, `${st} (${rawPct.toFixed(0)}%)`)
   );
 
   const catMap = Object.create(null);
@@ -1497,7 +1768,7 @@ function renderBudgets() {
     listEl.replaceChildren(makeEl(
       'div',
       { className: 'card' },
-      makeEl('div', { style: { color: 'var(--muted)', fontSize: '13.5px' }, text: 'No categories configured yet. Add categories in Settings.' })
+      makeEl('div', { style: { color: 'var(--mut)', fontSize: '14px' }, text: 'No categories configured yet. Add categories in Settings.' })
     ));
     return;
   }
@@ -1510,24 +1781,18 @@ function renderBudgets() {
     const cBar = cp !== null ? Math.min(cp, 100) : 0;
     const color = catColor(cat);
     const cBadge = cp === null
-      ? makeEl('span', { style: { fontSize: '12px', color: 'var(--muted)' }, text: 'No category limit' })
-      : makeEl('span', {
-          className: `badge ${cp > 100 ? 'badge-danger' : cp >= S.alertThreshold ? 'badge-warn' : 'badge-ok'}`,
-          text: `${cp > 100 ? '!' : cp >= S.alertThreshold ? '▲' : '✓'} ${cp.toFixed(0)}%`,
-        });
+      ? makeEl('span', { style: { fontSize: '12px', color: 'var(--mut)' }, text: 'No category limit' })
+      : makeStatusBadge(cp >= 100 ? 'danger' : cp >= S.alertThreshold ? 'warn' : 'ok', `${cp.toFixed(0)}%`);
 
     const header = makeEl(
       'div',
       { style: { display: 'flex', alignItems: 'center', gap: '12px', marginBottom: budgetPaise ? '10px' : '0' } },
-      makeEl('div', {
-        style: { width: '36px', height: '36px', borderRadius: '10px', background: `${color}22`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '16px', flexShrink: '0' },
-        text: catEmoji(cat),
-      }),
+      makeNoteSwatch(cat),
       makeEl(
         'div',
         { style: { flex: '1', minWidth: '0' } },
         makeEl('div', { style: { fontWeight: '600', fontSize: '14px' }, text: cat }),
-        makeEl('div', { className: 'num', style: { fontSize: '12.5px', color: 'var(--muted)' }, text: `Spent: ${formatINR(spentPaise)}${budgetPaise ? ' / ' + formatINR(budgetPaise) : ''}` })
+        makeEl('div', { className: 'num', style: { fontSize: '12px', color: 'var(--mut)' }, text: `Spent: ${formatINR(spentPaise)}${budgetPaise ? ' / ' + formatINR(budgetPaise) : ''}` })
       ),
       cBadge
     );
@@ -1535,10 +1800,10 @@ function renderBudgets() {
     const card = makeEl('div', { className: 'card card-sm', style: { marginBottom: '10px' } }, header);
     if (budgetPaise) {
       const innerBar = makeEl('div', {
-        className: `progress-bar ${cp > 100 ? 'danger' : cp >= S.alertThreshold ? 'warn' : ''}`,
+        className: `progress-bar ${cp >= 100 ? 'danger' : cp >= S.alertThreshold ? 'warn' : ''}`,
         style: { width: `${cBar}%` },
       });
-      if (cp < S.alertThreshold) innerBar.style.background = color;
+      if (cp < S.alertThreshold) innerBar.style.backgroundColor = color;
       card.appendChild(makeEl('div', { className: 'progress-wrap', style: { height: '8px' } }, innerBar));
     }
     return card;
@@ -1618,11 +1883,11 @@ function renderReports() {
   const expensesPaise = ptx.filter(t => t.type === 'expense').reduce((a, t) => a + t.amountPaise, 0);
   const netPaise = incomePaise - expensesPaise;
 
-  const lblStyle = { fontSize: '11px', fontWeight: '700', letterSpacing: '.08em', textTransform: 'uppercase', color: 'var(--muted)', marginBottom: '4px' };
+  const lblStyle = { fontSize: '12px', fontWeight: '500', color: 'var(--mut)', marginBottom: '4px' };
   document.getElementById('rpt-summary').replaceChildren(
-    makeEl('div', null, makeEl('div', { style: lblStyle, text: 'Income' }), makeEl('div', { className: 'num', style: { fontSize: '22px', fontWeight: '800', color: 'var(--ok)' }, text: formatINR(incomePaise) })),
-    makeEl('div', null, makeEl('div', { style: lblStyle, text: 'Expenses' }), makeEl('div', { className: 'num', style: { fontSize: '22px', fontWeight: '800', color: 'var(--danger)' }, text: formatINR(expensesPaise) })),
-    makeEl('div', null, makeEl('div', { style: lblStyle, text: `Net (${ptx.length} entries)` }), makeEl('div', { className: 'num', style: { fontSize: '22px', fontWeight: '800', color: netPaise >= 0 ? 'var(--ok)' : 'var(--danger)' }, text: formatINR(netPaise) }))
+    makeEl('div', null, makeEl('div', { style: lblStyle, text: 'Income' }), makeEl('div', { className: 'num', style: { fontSize: '24px', fontWeight: '600', color: 'var(--ok)' }, text: formatINR(incomePaise) })),
+    makeEl('div', null, makeEl('div', { style: lblStyle, text: 'Expenses' }), makeEl('div', { className: 'num', style: { fontSize: '24px', fontWeight: '600', color: 'var(--ink)' }, text: formatINR(expensesPaise) })),
+    makeEl('div', null, makeEl('div', { style: lblStyle, text: `Net (${ptx.length} entries)` }), makeEl('div', { className: 'num', style: { fontSize: '24px', fontWeight: '600', color: netPaise >= 0 ? 'var(--ok)' : 'var(--bad)' }, text: formatINR(netPaise) }))
   );
 
   const catMap = Object.create(null);
@@ -1639,6 +1904,12 @@ function renderReports() {
 function drawPie(entries, totalPaise) {
   const canvas = document.getElementById('pie-canvas');
   if (!canvas) return;
+  const cs = getComputedStyle(document.documentElement);
+  const surfColor = cs.getPropertyValue('--surf').trim() || '#fbfaf7';
+  const inkColor = cs.getPropertyValue('--ink').trim() || '#17181c';
+  const mutColor = cs.getPropertyValue('--mut').trim() || '#5d6068';
+  const lineColor = cs.getPropertyValue('--line').trim() || 'rgba(23,24,28,.13)';
+
   const dpr = window.devicePixelRatio || 1;
   const size = 188;
   canvas.style.width = size + 'px';
@@ -1651,57 +1922,57 @@ function drawPie(entries, totalPaise) {
   ctx.clearRect(0, 0, size, size);
 
   if (!entries.length || totalPaise <= 0) {
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillStyle = lineColor;
     ctx.beginPath();
     ctx.arc(size / 2, size / 2, size / 2 - 8, 0, Math.PI * 2);
     ctx.fill();
     ctx.beginPath();
     ctx.arc(size / 2, size / 2, (size / 2 - 8) * 0.56, 0, Math.PI * 2);
-    ctx.fillStyle = '#1a2030';
+    ctx.fillStyle = surfColor;
     ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.fillStyle = mutColor;
     ctx.font = '600 13px system-ui';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('No expenses', size / 2, size / 2);
     document.getElementById('pie-legend').replaceChildren(
-      makeEl('div', { style: { textAlign: 'center', color: 'var(--muted)', fontSize: '13px' }, text: 'No rupee expenses recorded in this period.' })
+      makeEl('div', { style: { textAlign: 'center', color: 'var(--mut)', fontSize: '14px' }, text: 'No rupee expenses recorded in this period.' })
     );
     return;
   }
 
   let ang = -Math.PI / 2;
   const cx = size / 2, cy = size / 2, r = size / 2 - 6;
-  entries.forEach(([, amtPaise], i) => {
+  entries.forEach(([cat, amtPaise]) => {
     const sl = (amtPaise / totalPaise) * Math.PI * 2;
     ctx.beginPath();
     ctx.moveTo(cx, cy);
     ctx.arc(cx, cy, r, ang, ang + sl);
     ctx.closePath();
-    ctx.fillStyle = CAT_COLORS[i % CAT_COLORS.length];
+    ctx.fillStyle = catColor(cat);
     ctx.fill();
     ang += sl;
   });
 
   ctx.beginPath();
   ctx.arc(cx, cy, r * 0.58, 0, Math.PI * 2);
-  ctx.fillStyle = '#1a2030';
+  ctx.fillStyle = surfColor;
   ctx.fill();
-  ctx.fillStyle = '#edf0f7';
+  ctx.fillStyle = inkColor;
   const totalText = formatINR(totalPaise);
-  ctx.font = totalText.length > 12 ? '700 11px system-ui' : '700 13px system-ui';
+  ctx.font = totalText.length > 12 ? '600 12px system-ui' : '600 14px system-ui';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(totalText, cx, cy);
 
-  document.getElementById('pie-legend').replaceChildren(...entries.map(([cat, amtPaise], i) => {
+  document.getElementById('pie-legend').replaceChildren(...entries.map(([cat, amtPaise]) => {
     const p = ((amtPaise / totalPaise) * 100).toFixed(0);
     return makeEl(
       'div',
       { className: 'pie-legend-item' },
-      makeEl('div', { className: 'pie-swatch', style: { background: CAT_COLORS[i % CAT_COLORS.length] } }),
+      makeNoteSwatch(cat),
       makeEl('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: cat }),
-      makeEl('span', { className: 'num', style: { marginLeft: 'auto', color: 'var(--muted)', flexShrink: '0' }, text: `${formatINR(amtPaise)} (${p}%)` })
+      makeEl('span', { className: 'num', style: { marginLeft: 'auto', color: 'var(--mut)', flexShrink: '0' }, text: `${formatINR(amtPaise)} (${p}%)` })
     );
   }));
 }
@@ -1879,16 +2150,15 @@ function renderSettingsCats() {
     const rmBtn = makeEl('button', {
       type: 'button',
       className: 'btn btn-icon',
-      style: { width: '32px', height: '32px', minHeight: '32px' },
       'aria-label': `Remove ${co.name}`,
       text: '✕',
     });
     rmBtn.addEventListener('click', () => removeCategoryAPI(co.id, co.name));
     return makeEl(
       'div',
-      { style: { display: 'flex', alignItems: 'center', gap: '10px', padding: '9px 0', borderBottom: '1px solid var(--border)' } },
-      makeEl('div', { style: { width: '10px', height: '10px', borderRadius: '50%', background: catColor(co.name), flexShrink: '0' } }),
-      makeEl('span', { style: { flex: '1', fontSize: '14px' }, text: `${catEmoji(co.name)} ${co.name}` }),
+      { style: { display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 0', borderBottom: '1px solid var(--line)' } },
+      makeNoteSwatch(co.name),
+      makeEl('span', { style: { flex: '1', fontSize: '14px' }, text: co.name }),
       rmBtn
     );
   }));
@@ -2048,21 +2318,22 @@ function dispatchBudgetAlert(type, title, msg) {
 
 function showInAppAlert(type, title, msg) {
   const banner = document.getElementById('alert-banner');
-  const budgetsBtn = makeEl('button', { type: 'button', className: 'alert-link', text: 'View Budgets →' });
+  const budgetsBtn = makeEl('button', { type: 'button', className: 'alert-link', text: 'View Budgets' });
   budgetsBtn.addEventListener('click', () => showScreen('budgets'));
-  const txBtn = makeEl('button', { type: 'button', className: 'alert-link', text: 'View Transactions →' });
+  const txBtn = makeEl('button', { type: 'button', className: 'alert-link', text: 'View Transactions' });
   txBtn.addEventListener('click', () => showScreen('transactions'));
   const closeBtn = makeEl('button', { type: 'button', className: 'alert-close', 'aria-label': 'Dismiss alert', text: '✕' });
 
+  const dotColor = type === 'danger' ? 'var(--bad)' : 'var(--warn)';
   const el = makeEl(
     'div',
     { className: `alert-item${type === 'danger' ? ' danger' : ''}`, role: 'status' },
-    makeEl('div', { className: 'alert-icon', 'aria-hidden': 'true', text: type === 'danger' ? '!' : '▲' }),
+    makeEl('div', { className: 'alert-dot-wrap' }, makeEl('span', { className: 'status-dot', style: { backgroundColor: dotColor }, 'aria-hidden': 'true' })),
     makeEl(
       'div',
       { style: { flex: '1', minWidth: '0' } },
-      makeEl('div', { style: { fontWeight: '700', fontSize: '14px', marginBottom: '3px' }, text: title }),
-      makeEl('div', { style: { fontSize: '13px', color: 'var(--text)', lineHeight: '1.5' }, text: msg }),
+      makeEl('div', { style: { fontWeight: '600', fontSize: '14px', marginBottom: '3px' }, text: title }),
+      makeEl('div', { style: { fontSize: '14px', color: 'var(--ink)', lineHeight: '1.55' }, text: msg }),
       makeEl('div', { className: 'alert-links' }, budgetsBtn, txBtn)
     ),
     closeBtn
@@ -2083,60 +2354,59 @@ function closeModal(id) {
 
 // ── Event Bindings (Strict CSP — Zero Inline Handlers) ────────────────────────
 function bindEventListeners() {
-  // Auth
-  document.querySelectorAll('[data-auth-tab]').forEach(btn => {
-    btn.addEventListener('click', () => switchAuthTab(btn.dataset.authTab));
-  });
+  // Auth state swaps (Log in <-> Create account)
+  document.getElementById('auth-switch-register').addEventListener('click', () => switchAuthState('register', true));
+  document.getElementById('auth-switch-login').addEventListener('click', () => switchAuthState('login', true));
   document.querySelectorAll('[data-pw-target]').forEach(btn => {
     btn.addEventListener('click', () => togglePw(btn.dataset.pwTarget, btn));
   });
 
-  document.getElementById('reg-pw').addEventListener('input', function () {
-    const v = this.value;
-    const hint = document.getElementById('reg-pw-hint');
-    if (!v) {
-      hint.className = 'field-hint';
-      hint.replaceChildren(
-        'Rule: ',
-        makeEl('strong', { text: 'At least 8 characters (8–72), English letters (A–Z, a–z) and numbers (0–9) only.' }),
-        ' No spaces or special characters.'
-      );
-      this.classList.remove('err');
-      return;
-    }
-    const ok = /^[a-zA-Z0-9]{8,72}$/.test(v);
-    const onlyAlnum = /^[a-zA-Z0-9]*$/.test(v);
-    if (ok) {
-      hint.className = 'field-hint ok';
-      hint.textContent = '✓ Password meets all rules.';
-      this.classList.remove('err');
-    } else if (!onlyAlnum) {
-      hint.className = 'field-hint bad';
-      hint.textContent = 'Only English letters (A–Z, a–z) and numbers (0–9) are allowed. Remove spaces and special characters.';
-      this.classList.add('err');
-    } else if (v.length < 8) {
-      hint.className = 'field-hint';
-      hint.textContent = `${8 - v.length} more character${8 - v.length === 1 ? '' : 's'} needed (letters and numbers only).`;
-      this.classList.remove('err');
-    } else {
-      hint.className = 'field-hint bad';
-      hint.textContent = 'Password cannot exceed 72 characters.';
-      this.classList.add('err');
-    }
-  });
+  // Validate on blur; once a field has errored, clear the error as soon as it becomes valid
+  const authFields = [
+    ['login-uid', 'login-uid-err'],
+    ['login-pw', 'login-pw-err'],
+    ['reg-uid', 'reg-uid-err'],
+    ['reg-pw', 'reg-pw-err'],
+  ];
+  for (const [inpId, errId] of authFields) {
+    const inp = document.getElementById(inpId);
+    inp.addEventListener('blur', () => {
+      const msg = validateAuthField(inpId);
+      setAuthFieldError(inpId, errId, msg);
+    });
+    inp.addEventListener('input', () => {
+      const errEl = document.getElementById(errId);
+      if (errEl.classList.contains('show')) {
+        const msg = validateAuthField(inpId);
+        if (!msg) setAuthFieldError(inpId, errId, '');
+      }
+      const formErrId = inpId.startsWith('login') ? 'login-err' : 'reg-err';
+      document.getElementById(formErrId)?.classList.remove('show');
+    });
+  }
 
   document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = document.getElementById('login-btn');
     const errEl = document.getElementById('login-err');
     errEl.classList.remove('show');
-    const userId = document.getElementById('login-uid').value.trim();
-    const password = document.getElementById('login-pw').value;
-    if (!userId || !password) {
-      errEl.textContent = 'Please enter both your user ID and password.';
-      errEl.classList.add('show');
+
+    const uidErr = validateAuthField('login-uid');
+    const pwErr = validateAuthField('login-pw');
+    setAuthFieldError('login-uid', 'login-uid-err', uidErr);
+    setAuthFieldError('login-pw', 'login-pw-err', pwErr);
+
+    if (uidErr) {
+      document.getElementById('login-uid').focus();
       return;
     }
+    if (pwErr) {
+      document.getElementById('login-pw').focus();
+      return;
+    }
+
+    const userId = document.getElementById('login-uid').value.trim();
+    const password = document.getElementById('login-pw').value;
     const orig = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Logging in…';
@@ -2145,11 +2415,15 @@ function bindEventListeners() {
       csrfToken = res.csrfToken || '';
       S.userId = res.userId;
       document.getElementById('login-pw').value = '';
-      document.getElementById('auth-screen').style.display = 'none';
       await loadUserData();
+      if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
       await afterSignInFlow();
     } catch (err) {
-      errEl.textContent = err.message;
+      if (err.status === 401) {
+        errEl.textContent = "That User ID and password don't match. Check them and try again.";
+      } else {
+        errEl.textContent = err.message;
+      }
       errEl.classList.add('show');
     } finally {
       btn.disabled = false;
@@ -2163,20 +2437,22 @@ function bindEventListeners() {
     const errEl = document.getElementById('reg-err');
     errEl.classList.remove('show');
 
+    const uidErr = validateAuthField('reg-uid');
+    const pwErr = validateAuthField('reg-pw');
+    setAuthFieldError('reg-uid', 'reg-uid-err', uidErr);
+    setAuthFieldError('reg-pw', 'reg-pw-err', pwErr);
+
+    if (uidErr) {
+      document.getElementById('reg-uid').focus();
+      return;
+    }
+    if (pwErr) {
+      document.getElementById('reg-pw').focus();
+      return;
+    }
+
     const userId = document.getElementById('reg-uid').value.trim();
     const password = document.getElementById('reg-pw').value;
-
-    if (!/^[a-zA-Z0-9_]{3,30}$/.test(userId)) {
-      errEl.textContent = 'User ID must be 3–30 characters using only letters, numbers, or underscores.';
-      errEl.classList.add('show');
-      return;
-    }
-    if (!/^[a-zA-Z0-9]{8,72}$/.test(password)) {
-      errEl.textContent = 'Password must be 8–72 characters using only English letters (A–Z, a–z) and numbers (0–9). No spaces or special characters.';
-      errEl.classList.add('show');
-      return;
-    }
-
     const orig = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Creating account…';
@@ -2185,8 +2461,8 @@ function bindEventListeners() {
       csrfToken = res.csrfToken || '';
       S.userId = res.userId;
       document.getElementById('reg-pw').value = '';
-      document.getElementById('auth-screen').style.display = 'none';
       await loadUserData();
+      if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
       await afterSignInFlow();
     } catch (err) {
       errEl.textContent = err.message;
@@ -2250,14 +2526,7 @@ function bindEventListeners() {
     btn.addEventListener('click', openAddTransaction);
   });
   document.getElementById('sync-btn').addEventListener('click', manualSync);
-
-  // Dashboard
-  document.querySelectorAll('[data-vp]').forEach(btn => {
-    btn.addEventListener('click', () => setPeriodView(btn.dataset.vp));
-  });
-  document.querySelectorAll('[data-dash-offset]').forEach(btn => {
-    btn.addEventListener('click', () => shiftDashOffset(Number(btn.dataset.dashOffset)));
-  });
+  document.getElementById('mobile-sync-btn')?.addEventListener('click', manualSync);
 
   // Transactions Filters
   document.getElementById('tx-search').addEventListener('input', debouncedLoadTransactions);
@@ -2282,6 +2551,9 @@ function bindEventListeners() {
     btn.addEventListener('click', () => shiftRptOffset(Number(btn.dataset.rptOffset)));
   });
   window.addEventListener('resize', () => {
+    if (currentScreen === 'reports' && S.userId) renderReports();
+  });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
     if (currentScreen === 'reports' && S.userId) renderReports();
   });
 
@@ -2321,11 +2593,20 @@ function bindEventListeners() {
   document.getElementById('del-confirm-btn').addEventListener('click', confirmDeleteTx);
   document.getElementById('del-acc-btn').addEventListener('click', doDeleteAccount);
 
-  // Global keyboard Escape closes modals
+  // Global keyboard shortcuts: Escape closes modals; '/' focuses search on Transactions only
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       document.querySelectorAll('.modal-overlay.open').forEach(m => m.classList.remove('open'));
       document.body.style.overflow = '';
+    } else if (
+      e.key === '/' &&
+      !e.metaKey && !e.ctrlKey && !e.altKey &&
+      currentScreen === 'transactions' &&
+      S.userId && S.setupDone &&
+      !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+    ) {
+      e.preventDefault();
+      document.getElementById('tx-search')?.focus();
     }
   });
 }
@@ -2340,18 +2621,26 @@ bindEventListeners();
       csrfToken = me.csrfToken || '';
       S.userId = me.userId;
       await loadUserData();
+      if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
       await afterSignInFlow();
     } else {
       showAuthScreen();
     }
   } catch (e) {
-    const retryBtn = makeEl('button', { type: 'button', className: 'btn btn-primary', style: { marginTop: '8px' }, text: 'Retry' });
+    if (e.status === 401) return;
+    const retryBtn = makeEl('button', {
+      type: 'button',
+      className: 'btn btn-primary',
+      style: { width: '100%' },
+      text: 'Try again',
+    });
     retryBtn.addEventListener('click', () => location.reload());
-    document.getElementById('global-loader').replaceChildren(
-      makeEl('div', { className: 'logo-icon', style: { width: '48px', height: '48px', fontSize: '24px', borderRadius: '14px' }, text: '₹' }),
-      makeEl('div', { style: { fontSize: '16px', fontWeight: '700' }, text: 'Cannot connect to server' }),
-      makeEl('div', { style: { fontSize: '13px', color: 'var(--muted)', maxWidth: '300px', textAlign: 'center' }, text: e.message }),
+    const card = document.getElementById('loader-card');
+    card.replaceChildren(
+      makeEl('h1', { className: 'auth-title', text: "Can't reach SpendWise" }),
+      makeEl('p', { className: 'auth-subtitle', text: 'Check your connection and try again.' }),
       retryBtn
     );
+    setTopView('global-loader');
   }
 })();
