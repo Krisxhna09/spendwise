@@ -8,7 +8,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { DatabaseSync } = require('node:sqlite');
 const bcrypt = require('bcryptjs');
-const { createApp, parseRupeesToPaise, paiseToDecimalString, sanitizeStoredText } = require('../server');
+const { createApp, parseRupeesToPaise, paiseToDecimalString, sanitizeStoredText, parseSenderAddress } = require('../server');
 
 class TestClient {
   constructor(baseUrl, mailLog = null) {
@@ -956,5 +956,56 @@ test('health endpoint allows internal HTTP probes in production and respects DAT
       else process.env[k] = v;
     }
     fs.rmSync(volRoot, { recursive: true, force: true });
+  }
+});
+
+test('parseSenderAddress and Brevo HTTPS API dispatch format OTP payloads cleanly', async () => {
+  assert.deepEqual(parseSenderAddress('SpendWise <Sender@Gmail.com>'), { name: 'SpendWise', email: 'sender@gmail.com' });
+  assert.deepEqual(parseSenderAddress('onlyemail@example.com'), { name: 'SpendWise', email: 'onlyemail@example.com' });
+  assert.equal(parseSenderAddress('invalid-sender'), null);
+
+  const brevoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spendwise-brevo-'));
+  const origFetch = globalThis.fetch;
+  const capturedReq = [];
+  const brevoApp = createApp({
+    dataDir: brevoDir,
+    dbPath: path.join(brevoDir, 'brevo.db'),
+    sessionSecret: 'brevo-secret-key-at-least-32-chars-long',
+    brevoApiKey: 'xkeysib-test-key',
+    emailFrom: 'SpendWise <manendrapandit81@gmail.com>',
+    quiet: true,
+  });
+  const brevoSrv = http.createServer(brevoApp.app);
+  await new Promise(r => brevoSrv.listen(0, '127.0.0.1', r));
+  const brevoUrl = `http://127.0.0.1:${brevoSrv.address().port}`;
+
+  globalThis.fetch = async (url, opts) => {
+    if (String(url) === 'https://api.brevo.com/v3/smtp/email') {
+      capturedReq.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
+      return new Response(JSON.stringify({ messageId: '<msg-1@brevo>' }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(url, opts);
+  };
+
+  try {
+    const res = await origFetch(brevoUrl + '/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'BrevoUser1', email: 'dest@example.com', password: 'BrevoPass99' }),
+    });
+    assert.equal(res.status, 202);
+    assert.equal(capturedReq.length, 1);
+    assert.equal(capturedReq[0].headers['api-key'], 'xkeysib-test-key');
+    assert.deepEqual(capturedReq[0].body.sender, { name: 'SpendWise', email: 'manendrapandit81@gmail.com' });
+    assert.deepEqual(capturedReq[0].body.to, [{ email: 'dest@example.com' }]);
+    assert.match(capturedReq[0].body.textContent, /\b\d{6}\b/);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise(r => brevoSrv.close(r));
+    brevoApp.db.close();
+    fs.rmSync(brevoDir, { recursive: true, force: true });
   }
 });

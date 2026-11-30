@@ -214,6 +214,18 @@ function maskEmail(email) {
   return `${shown}@${domain}`;
 }
 
+function parseSenderAddress(raw) {
+  const s = String(raw || '').trim();
+  const m = /^(.+?)\s*<([^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,})>$/.exec(s);
+  if (m) {
+    const name = m[1].replace(/^["']|["']$/g, '').trim() || 'SpendWise';
+    return { name, email: m[2].trim().toLowerCase() };
+  }
+  const lowered = s.toLowerCase();
+  if (validateEmail(lowered)) return { name: 'SpendWise', email: lowered };
+  return null;
+}
+
 function generateOtpCode() {
   return String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
 }
@@ -880,7 +892,7 @@ function createApp(options = {}) {
       : purpose === 'bind_email'
         ? 'Confirm your email address'
         : 'Sign-in verification';
-    const subject = `SpendWise — ${purposeText} (${code})`;
+    const subject = `SpendWise — ${purposeText}`;
     const text = [
       `Your SpendWise 6-digit verification code is: ${code}`,
       '',
@@ -894,8 +906,50 @@ function createApp(options = {}) {
       return { transport: 'custom' };
     }
 
+    const emailFrom = options.emailFrom ?? process.env.EMAIL_FROM ?? process.env.SMTP_FROM ?? options.smtpUser ?? process.env.SMTP_USER;
+    const brevoApiKey = options.brevoApiKey ?? process.env.BREVO_API_KEY;
+    if (brevoApiKey) {
+      const sender = parseSenderAddress(emailFrom);
+      if (!sender) {
+        logEvent('error', 'auth.otp.config_missing', { provider: 'brevo', missing: 'EMAIL_FROM' });
+        const err = new Error('Email sender (EMAIL_FROM) is not configured.');
+        err.status = 503;
+        throw err;
+      }
+      let res;
+      try {
+        res = await fetch('https://api.brevo.com/v3/smtp/email', {
+          method: 'POST',
+          headers: {
+            'api-key': brevoApiKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            sender,
+            to: [{ email: to }],
+            subject,
+            textContent: text,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch (fetchErr) {
+        logEvent('error', 'auth.otp.brevo_network_error', { message: fetchErr.message });
+        const err = new Error('Could not reach email service. Please try again shortly.');
+        err.status = 502;
+        throw err;
+      }
+      if (!res.ok) {
+        const bodyTxt = await res.text().catch(() => '');
+        logEvent('error', 'auth.otp.brevo_error', { status: res.status, body: bodyTxt.slice(0, 200) });
+        const err = new Error('Could not send verification email. Please check your sender settings and try again.');
+        err.status = 502;
+        throw err;
+      }
+      return { transport: 'brevo' };
+    }
+
     const resendApiKey = options.resendApiKey ?? process.env.RESEND_API_KEY;
-    const emailFrom = options.emailFrom ?? process.env.EMAIL_FROM ?? process.env.SMTP_FROM;
     if (resendApiKey) {
       if (!emailFrom) {
         logEvent('error', 'auth.otp.config_missing', { provider: 'resend', missing: 'EMAIL_FROM' });
@@ -903,15 +957,23 @@ function createApp(options = {}) {
         err.status = 503;
         throw err;
       }
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ from: emailFrom, to: [to], subject, text }),
-        signal: AbortSignal.timeout(10_000),
-      });
+      let res;
+      try {
+        res = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ from: emailFrom, to: [to], subject, text }),
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch (fetchErr) {
+        logEvent('error', 'auth.otp.resend_network_error', { message: fetchErr.message });
+        const err = new Error('Could not reach email service. Please try again shortly.');
+        err.status = 502;
+        throw err;
+      }
       if (!res.ok) {
         const bodyTxt = await res.text().catch(() => '');
         logEvent('error', 'auth.otp.resend_error', { status: res.status, body: bodyTxt.slice(0, 200) });
@@ -925,8 +987,15 @@ function createApp(options = {}) {
     const smtp = getSmtpTransport();
     if (smtp) {
       const fromAddr = emailFrom || options.smtpUser || process.env.SMTP_USER;
-      await smtp.sendMail({ from: fromAddr, to, subject, text });
-      return { transport: 'smtp' };
+      try {
+        await smtp.sendMail({ from: fromAddr, to, subject, text });
+        return { transport: 'smtp' };
+      } catch (smtpErr) {
+        logEvent('error', 'auth.otp.smtp_error', { message: smtpErr.message, code: smtpErr.code || null });
+        const err = new Error('Could not send verification email via SMTP. Check host/port or switch to an HTTPS email provider.');
+        err.status = 502;
+        throw err;
+      }
     }
 
     if (process.env.NODE_ENV !== 'production') {
@@ -937,7 +1006,7 @@ function createApp(options = {}) {
     }
 
     logEvent('error', 'auth.otp.config_missing', { reason: 'no_email_provider_in_production' });
-    const err = new Error('Email delivery is not configured on the server (set RESEND_API_KEY + EMAIL_FROM or SMTP_*).');
+    const err = new Error('Email delivery is not configured on the server (set BREVO_API_KEY, RESEND_API_KEY + EMAIL_FROM, or SMTP_*).');
     err.status = 503;
     throw err;
   }
@@ -2159,6 +2228,7 @@ module.exports = {
   normalizeEmailInput,
   validateEmail,
   maskEmail,
+  parseSenderAddress,
   parseRupeesToPaise,
   paiseToDecimalString,
   sanitize,

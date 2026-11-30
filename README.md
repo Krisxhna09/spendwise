@@ -9,7 +9,7 @@ SpendWise is a security-hardened personal finance web app for tracking **Indian 
 ## Features
 
 - **Ledger Design System (`v2.1.0`):** Automatic light and dark theme via `prefers-color-scheme`, tabular numerals (`Intl.NumberFormat('en-IN')`), Indian currency-note category swatches, accessible focus outlines, and reduced-motion support.
-- **Email OTP Auth & Quick Setup:** Registration asks for a unique **Email ID** verified with a 6-digit OTP; sign-in uses User ID + Password followed by Email OTP (`RESEND_API_KEY` or `SMTP_*`, with console preview in local dev). Legacy accounts without an email can sign in once and verify an email ID right away. Includes the 4-step INR onboarding wizard and duplicate-safe legacy `spendwise_v2` import.
+- **Email OTP Auth & Quick Setup:** Registration asks for a unique **Email ID** verified with a 6-digit OTP; sign-in uses User ID + Password followed by Email OTP (`BREVO_API_KEY`, `RESEND_API_KEY`, or `SMTP_*`, with console preview in local dev). Legacy accounts without an email can sign in once and verify an email ID right away. Includes the 4-step INR onboarding wizard and duplicate-safe legacy `spendwise_v2` import.
 - **Read-Only Overview Dashboard:** Current-period 4-tile KPI strip (`Balance`, `Income`, `Spent`, `Left` / `Over by`), daily spending pace headline, ruler budget bar with a `Today` elapsed-time marker, 5 newest period transactions linking to **Transactions**, and top-6 category bars.
 - **Transactions, Budgets & Reports:** Full CRUD via slide-over/bottom-sheet drawer, parameterized SQL search (`q`, type, category, date range, sorting, LIKE wildcard escaping), overall & per-category limits, period charts (Weekly / Monthly / Yearly), and CSV export.
 
@@ -65,8 +65,9 @@ See `.env.example` for defaults:
 | `TRUST_PROXY` | Set to `1` behind a single reverse proxy (such as Railway) |
 | `DATA_DIR` | Directory for `spendwise.db` and `.session-secret` (defaults to `RAILWAY_VOLUME_MOUNT_PATH` or project root) |
 | `DB_PATH` | Optional explicit path to the SQLite database file |
-| `RESEND_API_KEY` / `EMAIL_FROM` | Resend HTTPS API credentials for sending 6-digit Email OTP codes (recommended on Railway) |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | Optional SMTP transport via `nodemailer` if not using Resend (local dev logs OTP to terminal when omitted) |
+| `BREVO_API_KEY` / `EMAIL_FROM` | Brevo HTTPS transactional email API key + verified sender (recommended on Railway; no custom domain required) |
+| `RESEND_API_KEY` / `EMAIL_FROM` | Alternative Resend HTTPS API credentials for sending 6-digit Email OTP codes |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | Optional SMTP transport via `nodemailer` if not using Brevo/Resend (local dev logs OTP to terminal when omitted) |
 
 ---
 
