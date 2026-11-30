@@ -1165,6 +1165,12 @@
             <div class="field-hint" id="reg-uid-hint">Letters, numbers and underscores. 3–30 characters.</div>
             <div class="field-error" id="reg-uid-err" role="alert"></div>
           </div>
+          <div class="field-group" style="margin-bottom:16px;">
+            <label class="field-label" for="reg-email">Email ID</label>
+            <input class="field-input" type="email" id="reg-email" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="254" aria-describedby="reg-email-hint reg-email-err" required/>
+            <div class="field-hint" id="reg-email-hint">We'll send a 6-digit verification code here.</div>
+            <div class="field-error" id="reg-email-err" role="alert"></div>
+          </div>
           <div class="field-group" style="margin-bottom:18px;">
             <label class="field-label" for="reg-pw">Password</label>
             <div class="pw-wrap">
@@ -1178,6 +1184,28 @@
           <button type="submit" class="btn btn-primary" id="register-btn" style="width:100%;min-height:44px;">Create account</button>
         </form>
         <div class="auth-escape">Already have an account? <button type="button" class="auth-link-btn" id="auth-switch-login">Log in</button></div>
+      </section>
+
+      <!-- Email OTP verification state (shared by Log in & Create account) -->
+      <section id="auth-state-otp" hidden>
+        <h1 class="auth-title">Check your email</h1>
+        <p class="auth-subtitle" id="otp-subtitle">Enter the 6-digit verification code sent to your email.</p>
+        <form id="otp-form" novalidate>
+          <div class="field-group" style="margin-bottom:16px;">
+            <label class="field-label" for="otp-code">Verification code</label>
+            <input class="field-input num" type="text" id="otp-code" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" aria-describedby="otp-hint otp-code-err" style="letter-spacing:0.18em;font-weight:600;" required/>
+            <div class="field-hint" id="otp-hint">6 digits · expires in 10 minutes.</div>
+            <div class="field-error" id="otp-code-err" role="alert"></div>
+          </div>
+          <div class="err-msg" id="otp-err" style="margin-bottom:16px;" role="status" aria-live="polite"></div>
+          <button type="submit" class="btn btn-primary" id="otp-verify-btn" style="width:100%;min-height:44px;">Verify &amp; continue</button>
+        </form>
+        <div class="auth-escape">
+          Didn't get a code? <button type="button" class="auth-link-btn" id="otp-resend-btn">Resend code</button>
+          <div style="margin-top:8px;">
+            <button type="button" class="auth-link-btn" id="otp-back-btn">Use a different account</button>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -1708,6 +1736,13 @@
             </div>
             <button type="button" class="btn btn-ghost btn-sm js-logout-btn">Log out</button>
           </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Email verification (OTP sign-in)</div>
+              <div class="setting-sub" id="set-email-sub">Not added yet</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="set-email-btn">Add email</button>
+          </div>
           <div class="setting-row" id="set-review-row" style="display:none;">
             <div>
               <div class="setting-label">Non-INR records awaiting review</div>
@@ -1872,6 +1907,53 @@
     <div style="display:flex;gap:10px;justify-content:flex-end;">
       <button type="button" class="btn btn-ghost" data-close-modal="reset-modal">Cancel</button>
       <button type="button" class="btn btn-danger" id="del-acc-btn">Delete permanently</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add / Verify Email Modal (Legacy email prompt & Settings update) -->
+<div class="modal-overlay" id="email-modal" role="dialog" aria-modal="true" aria-labelledby="email-modal-title">
+  <div class="modal" style="max-width:420px;">
+    <div class="modal-header">
+      <span class="modal-title" id="email-modal-title">Add your email address</span>
+      <button type="button" class="btn-icon btn" data-close-modal="email-modal" aria-label="Close">✕</button>
+    </div>
+    <div id="email-step-request">
+      <p style="color:var(--mut);font-size:14px;line-height:1.55;margin-bottom:16px;" id="email-modal-desc">
+        Add and verify an email ID so future sign-ins use a 6-digit email verification code.
+      </p>
+      <form id="bind-email-form" novalidate>
+        <div class="field-group" style="margin-bottom:14px;">
+          <label class="field-label" for="bind-email">Email ID</label>
+          <input class="field-input" type="email" id="bind-email" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="254" required/>
+        </div>
+        <div class="field-group" id="bind-cur-pw-wrap" style="margin-bottom:16px;display:none;">
+          <label class="field-label" for="bind-cur-pw">Current password</label>
+          <input class="field-input" type="password" id="bind-cur-pw" autocomplete="current-password"/>
+        </div>
+        <div class="err-msg" id="bind-req-err" style="margin-bottom:14px;" role="status" aria-live="polite"></div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;">
+          <button type="button" class="btn btn-ghost" data-close-modal="email-modal" id="bind-later-btn">Later</button>
+          <button type="submit" class="btn btn-primary" id="bind-send-btn">Send code</button>
+        </div>
+      </form>
+    </div>
+    <div id="email-step-verify" hidden>
+      <p style="color:var(--mut);font-size:14px;line-height:1.55;margin-bottom:16px;" id="bind-otp-sub">
+        Enter the 6-digit verification code sent to your email.
+      </p>
+      <form id="bind-otp-form" novalidate>
+        <div class="field-group" style="margin-bottom:14px;">
+          <label class="field-label" for="bind-otp-code">Verification code</label>
+          <input class="field-input num" type="text" id="bind-otp-code" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" style="letter-spacing:0.18em;font-weight:600;" required/>
+          <div class="field-hint">6 digits · expires in 10 minutes.</div>
+        </div>
+        <div class="err-msg" id="bind-verify-err" style="margin-bottom:14px;" role="status" aria-live="polite"></div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;">
+          <button type="button" class="btn btn-ghost" id="bind-change-email-btn">Change email</button>
+          <button type="submit" class="btn btn-primary" id="bind-verify-btn">Verify &amp; save</button>
+        </div>
+      </form>
     </div>
   </div>
 </div>

@@ -83,6 +83,10 @@ let S = resetStateObj();
 function resetStateObj() {
   return {
     userId: null,
+    email: null,
+    emailVerified: false,
+    needsEmailSetup: false,
+    emailPromptShown: false,
     setupDone: false,
     period: 'monthly',
     limitPaise: 1000000, // ₹10,000.00
@@ -102,6 +106,11 @@ function resetStateObj() {
     fetchErrors: { settings: null, categories: null, transactions: null },
   };
 }
+
+let pendingOtp = null;
+let otpResendTimer = null;
+let otpResendLeft = 0;
+let bindOtpChallengeId = null;
 
 let rptPeriod = null;
 let rptOffset = 0;
@@ -278,7 +287,12 @@ async function api(method, path, body) {
     throw netErr;
   }
 
-  if (res.status === 401 && path !== '/api/auth/login') {
+  const isAuthCredentialEndpoint =
+    path === '/api/auth/login' ||
+    path.startsWith('/api/auth/otp/') ||
+    path === '/api/auth/email/verify-otp';
+
+  if (res.status === 401 && !isAuthCredentialEndpoint) {
     csrfToken = '';
     S = resetStateObj();
     showAuthScreen();
@@ -446,6 +460,12 @@ function validateAuthField(inputId) {
       ? ''
       : 'User ID needs 3–30 letters, numbers or underscores.';
   }
+  if (inputId === 'reg-email' || inputId === 'bind-email') {
+    const trimmed = val.trim().toLowerCase();
+    return trimmed.length >= 3 && trimmed.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(trimmed)
+      ? ''
+      : 'Enter a valid email address.';
+  }
   if (inputId === 'login-pw') {
     if (val.length < 8) return 'Password needs at least 8 characters.';
     if (val.length > 72) return 'Password needs 8–72 characters.';
@@ -458,6 +478,11 @@ function validateAuthField(inputId) {
     }
     return '';
   }
+  if (inputId === 'otp-code') {
+    return /^\d{6}$/.test(val.trim())
+      ? ''
+      : 'Enter the 6-digit verification code from your email.';
+  }
   return '';
 }
 
@@ -465,25 +490,89 @@ function clearAllAuthErrors() {
   setAuthFieldError('login-uid', 'login-uid-err', '');
   setAuthFieldError('login-pw', 'login-pw-err', '');
   setAuthFieldError('reg-uid', 'reg-uid-err', '');
+  setAuthFieldError('reg-email', 'reg-email-err', '');
   setAuthFieldError('reg-pw', 'reg-pw-err', '');
-  document.getElementById('login-err').classList.remove('show');
-  document.getElementById('login-err').textContent = '';
-  document.getElementById('reg-err').classList.remove('show');
-  document.getElementById('reg-err').textContent = '';
+  setAuthFieldError('otp-code', 'otp-code-err', '');
+  ['login-err', 'reg-err', 'otp-err'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.classList.remove('show');
+      el.textContent = '';
+    }
+  });
+}
+
+function stopOtpResendCooldown() {
+  if (otpResendTimer) {
+    clearInterval(otpResendTimer);
+    otpResendTimer = null;
+  }
+  otpResendLeft = 0;
+  const btn = document.getElementById('otp-resend-btn');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Resend code';
+  }
+}
+
+function startOtpResendCooldown(seconds = 30) {
+  stopOtpResendCooldown();
+  otpResendLeft = seconds;
+  const btn = document.getElementById('otp-resend-btn');
+  if (!btn) return;
+  const syncLabel = () => {
+    if (otpResendLeft <= 0) {
+      stopOtpResendCooldown();
+    } else {
+      btn.disabled = true;
+      btn.textContent = `Resend code (${otpResendLeft}s)`;
+    }
+  };
+  syncLabel();
+  otpResendTimer = setInterval(() => {
+    otpResendLeft -= 1;
+    syncLabel();
+  }, 1000);
 }
 
 function switchAuthState(state, moveFocus = false) {
-  const isLogin = state === 'login';
-  const loginSec = document.getElementById('auth-state-login');
-  const regSec = document.getElementById('auth-state-register');
-  loginSec.hidden = !isLogin;
-  loginSec.style.display = isLogin ? 'block' : 'none';
-  regSec.hidden = isLogin;
-  regSec.style.display = isLogin ? 'none' : 'block';
-  clearAllAuthErrors();
-  if (moveFocus) {
-    document.getElementById(isLogin ? 'login-uid' : 'reg-uid')?.focus();
+  const states = [
+    ['login', 'auth-state-login', 'login-uid'],
+    ['register', 'auth-state-register', 'reg-uid'],
+    ['otp', 'auth-state-otp', 'otp-code'],
+  ];
+  for (const [name, secId] of states) {
+    const el = document.getElementById(secId);
+    const active = name === state;
+    if (el) {
+      el.hidden = !active;
+      el.style.display = active ? 'block' : 'none';
+    }
   }
+  clearAllAuthErrors();
+  if (state !== 'otp') {
+    stopOtpResendCooldown();
+    pendingOtp = null;
+  }
+  if (moveFocus) {
+    const target = states.find(s => s[0] === state)?.[2];
+    if (target) document.getElementById(target)?.focus();
+  }
+}
+
+function enterOtpChallenge(res) {
+  pendingOtp = {
+    challengeId: res.challengeId,
+    purpose: res.purpose,
+    maskedEmail: res.maskedEmail,
+  };
+  document.getElementById('otp-subtitle').textContent =
+    `Enter the 6-digit code sent to ${res.maskedEmail || 'your email'}.`;
+  document.getElementById('otp-code').value = '';
+  document.getElementById('otp-back-btn').textContent =
+    res.purpose === 'register' ? 'Back to create account' : 'Use a different account';
+  switchAuthState('otp', true);
+  startOtpResendCooldown(30);
 }
 
 function showAuthScreen() {
@@ -502,6 +591,14 @@ function togglePw(inputId, btn) {
   btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 }
 
+function applyAuthIdentity(res) {
+  csrfToken = res.csrfToken || '';
+  S.userId = res.userId;
+  S.email = res.email || null;
+  S.emailVerified = Boolean(res.emailVerified);
+  S.needsEmailSetup = Boolean(res.needsEmailSetup);
+}
+
 async function afterSignInFlow() {
   if (hasUnimportedLocalData()) {
     checkForLocalImport(false);
@@ -513,6 +610,10 @@ async function afterSignInFlow() {
   }
   showScreen('dashboard');
   renderMainApp();
+  if (S.needsEmailSetup && !S.emailPromptShown) {
+    S.emailPromptShown = true;
+    openEmailModal(false);
+  }
 }
 
 async function doLogout() {
@@ -521,6 +622,9 @@ async function doLogout() {
   } catch {}
   csrfToken = '';
   S = resetStateObj();
+  pendingOtp = null;
+  bindOtpChallengeId = null;
+  stopOtpResendCooldown();
   rptPeriod = null;
   rptOffset = 0;
   ['d-recent', 'd-cats', 'd-budget-hero', 'tx-list', 'b-cat-list', 'set-cats-list', 'alert-banner', 'review-banner', 'pie-legend', 'bar-chart', 'rpt-summary'].forEach(id => {
@@ -530,7 +634,9 @@ async function doLogout() {
   document.getElementById('login-uid').value = '';
   document.getElementById('login-pw').value = '';
   document.getElementById('reg-uid').value = '';
+  document.getElementById('reg-email').value = '';
   document.getElementById('reg-pw').value = '';
+  document.getElementById('otp-code').value = '';
   clearAllAuthErrors();
   showAuthScreen();
 }
@@ -2039,8 +2145,54 @@ function syncSettingsUI() {
   document.getElementById('set-inapp').checked = S.notifInApp;
   document.getElementById('set-browser').checked = S.notifBrowser;
   document.getElementById('set-threshold').value = S.alertThreshold;
+
+  const emailSub = document.getElementById('set-email-sub');
+  const emailBtn = document.getElementById('set-email-btn');
+  if (emailSub && emailBtn) {
+    if (S.email && S.emailVerified) {
+      emailSub.textContent = `${S.email} · Verified`;
+      emailBtn.textContent = 'Change email';
+    } else if (S.email) {
+      emailSub.textContent = `${S.email} · Unverified`;
+      emailBtn.textContent = 'Verify email';
+    } else {
+      emailSub.textContent = 'Not added yet — add an email ID for OTP sign-in';
+      emailBtn.textContent = 'Add email';
+    }
+  }
+
   renderSettingsCats();
   checkNotifPerm();
+}
+
+function setEmailModalStep(step) {
+  const reqStep = document.getElementById('email-step-request');
+  const verStep = document.getElementById('email-step-verify');
+  const isReq = step === 'request';
+  reqStep.hidden = !isReq;
+  reqStep.style.display = isReq ? 'block' : 'none';
+  verStep.hidden = isReq;
+  verStep.style.display = isReq ? 'none' : 'block';
+}
+
+function openEmailModal(fromSettings = false) {
+  bindOtpChallengeId = null;
+  document.getElementById('bind-email').value = S.email || '';
+  document.getElementById('bind-cur-pw').value = '';
+  document.getElementById('bind-otp-code').value = '';
+  document.getElementById('bind-req-err').classList.remove('show');
+  document.getElementById('bind-verify-err').classList.remove('show');
+
+  const isUpdate = Boolean(S.email && S.emailVerified);
+  document.getElementById('email-modal-title').textContent = isUpdate ? 'Change email address' : 'Add your email address';
+  document.getElementById('email-modal-desc').textContent = isUpdate
+    ? 'Enter your new email ID and current password. We will send a 6-digit verification code.'
+    : 'Add and verify an email ID so future sign-ins use a 6-digit email verification code.';
+  document.getElementById('bind-cur-pw-wrap').style.display = isUpdate ? 'flex' : 'none';
+  document.getElementById('bind-later-btn').textContent = fromSettings ? 'Cancel' : 'Later';
+  setEmailModalStep('request');
+  openModal('email-modal');
+  setTimeout(() => document.getElementById('bind-email')?.focus(), 120);
 }
 
 async function saveRupeeSetting(which, rawVal) {
@@ -2200,6 +2352,15 @@ async function removeCategoryAPI(id, name) {
   }
 }
 
+/**
+ * Escape a CSV cell value and neutralize leading spreadsheet formula triggers (CWE-1236).
+ */
+function csvCell(value) {
+  const str = String(value ?? '');
+  const safe = /^[=+\-@\t\r]|^\s+[=+\-@]/.test(str) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 function exportCSV() {
   const rows = [['Date', 'Type', 'Category', 'Amount', 'Currency', 'Status', 'Note']];
   S.transactions.forEach(t => {
@@ -2221,11 +2382,13 @@ function exportCSV() {
       ]);
     }
   });
-  const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+  const csv = rows.map(r => r.map(csvCell).join(',')).join('\n');
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.href = url;
   a.download = `spendwise-inr-${todayStr()}.csv`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function openDeleteAccountModal() {
@@ -2354,9 +2517,34 @@ function closeModal(id) {
 
 // ── Event Bindings (Strict CSP — Zero Inline Handlers) ────────────────────────
 function bindEventListeners() {
-  // Auth state swaps (Log in <-> Create account)
+  // Auth state swaps (Log in <-> Create account <-> Email OTP)
   document.getElementById('auth-switch-register').addEventListener('click', () => switchAuthState('register', true));
   document.getElementById('auth-switch-login').addEventListener('click', () => switchAuthState('login', true));
+  document.getElementById('otp-back-btn').addEventListener('click', () => {
+    const target = pendingOtp?.purpose === 'register' ? 'register' : 'login';
+    api('POST', '/api/auth/otp/cancel').catch(() => {});
+    switchAuthState(target, true);
+  });
+  document.getElementById('otp-resend-btn').addEventListener('click', async () => {
+    if (!pendingOtp?.challengeId || otpResendLeft > 0) return;
+    const btn = document.getElementById('otp-resend-btn');
+    const errEl = document.getElementById('otp-err');
+    errEl.classList.remove('show');
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const res = await api('POST', '/api/auth/otp/resend', { challengeId: pendingOtp.challengeId });
+      document.getElementById('otp-subtitle').textContent =
+        `Enter the 6-digit code sent to ${res.maskedEmail || pendingOtp.maskedEmail}.`;
+      startOtpResendCooldown(30);
+      toast('New verification code sent.', 'ok', 2800);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Resend code';
+      errEl.textContent = err.message;
+      errEl.classList.add('show');
+    }
+  });
   document.querySelectorAll('[data-pw-target]').forEach(btn => {
     btn.addEventListener('click', () => togglePw(btn.dataset.pwTarget, btn));
   });
@@ -2366,7 +2554,9 @@ function bindEventListeners() {
     ['login-uid', 'login-uid-err'],
     ['login-pw', 'login-pw-err'],
     ['reg-uid', 'reg-uid-err'],
+    ['reg-email', 'reg-email-err'],
     ['reg-pw', 'reg-pw-err'],
+    ['otp-code', 'otp-code-err'],
   ];
   for (const [inpId, errId] of authFields) {
     const inp = document.getElementById(inpId);
@@ -2380,7 +2570,7 @@ function bindEventListeners() {
         const msg = validateAuthField(inpId);
         if (!msg) setAuthFieldError(inpId, errId, '');
       }
-      const formErrId = inpId.startsWith('login') ? 'login-err' : 'reg-err';
+      const formErrId = inpId.startsWith('login') ? 'login-err' : inpId.startsWith('reg') ? 'reg-err' : 'otp-err';
       document.getElementById(formErrId)?.classList.remove('show');
     });
   }
@@ -2412,9 +2602,12 @@ function bindEventListeners() {
     btn.textContent = 'Logging in…';
     try {
       const res = await api('POST', '/api/auth/login', { userId, password });
-      csrfToken = res.csrfToken || '';
-      S.userId = res.userId;
       document.getElementById('login-pw').value = '';
+      if (res.otpRequired) {
+        enterOtpChallenge(res);
+        return;
+      }
+      applyAuthIdentity(res);
       await loadUserData();
       if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
       await afterSignInFlow();
@@ -2438,12 +2631,18 @@ function bindEventListeners() {
     errEl.classList.remove('show');
 
     const uidErr = validateAuthField('reg-uid');
+    const emailErr = validateAuthField('reg-email');
     const pwErr = validateAuthField('reg-pw');
     setAuthFieldError('reg-uid', 'reg-uid-err', uidErr);
+    setAuthFieldError('reg-email', 'reg-email-err', emailErr);
     setAuthFieldError('reg-pw', 'reg-pw-err', pwErr);
 
     if (uidErr) {
       document.getElementById('reg-uid').focus();
+      return;
+    }
+    if (emailErr) {
+      document.getElementById('reg-email').focus();
       return;
     }
     if (pwErr) {
@@ -2452,15 +2651,62 @@ function bindEventListeners() {
     }
 
     const userId = document.getElementById('reg-uid').value.trim();
+    const email = document.getElementById('reg-email').value.trim().toLowerCase();
     const password = document.getElementById('reg-pw').value;
     const orig = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Creating account…';
     try {
-      const res = await api('POST', '/api/auth/register', { userId, password });
-      csrfToken = res.csrfToken || '';
-      S.userId = res.userId;
+      const res = await api('POST', '/api/auth/register', { userId, email, password });
       document.getElementById('reg-pw').value = '';
+      if (res.otpRequired) {
+        enterOtpChallenge(res);
+        return;
+      }
+      applyAuthIdentity(res);
+      await loadUserData();
+      if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
+      await afterSignInFlow();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.add('show');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+
+  document.getElementById('otp-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('otp-err');
+    errEl.classList.remove('show');
+
+    const codeErr = validateAuthField('otp-code');
+    setAuthFieldError('otp-code', 'otp-code-err', codeErr);
+    if (codeErr) {
+      document.getElementById('otp-code').focus();
+      return;
+    }
+    if (!pendingOtp?.challengeId) {
+      errEl.textContent = 'Verification session expired. Please start again.';
+      errEl.classList.add('show');
+      return;
+    }
+
+    const btn = document.getElementById('otp-verify-btn');
+    const code = document.getElementById('otp-code').value.trim();
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Verifying…';
+    try {
+      const res = await api('POST', '/api/auth/otp/verify', {
+        challengeId: pendingOtp.challengeId,
+        code,
+      });
+      pendingOtp = null;
+      stopOtpResendCooldown();
+      document.getElementById('otp-code').value = '';
+      applyAuthIdentity(res);
       await loadUserData();
       if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
       await afterSignInFlow();
@@ -2584,6 +2830,95 @@ function bindEventListeners() {
   document.getElementById('set-import-btn').addEventListener('click', () => checkForLocalImport(true));
   document.getElementById('set-export-btn').addEventListener('click', exportCSV);
   document.getElementById('set-del-acc-btn').addEventListener('click', openDeleteAccountModal);
+  document.getElementById('set-email-btn').addEventListener('click', () => openEmailModal(true));
+
+  // Add / Verify Email Modal (legacy binding & Settings update)
+  document.getElementById('bind-email-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('bind-req-err');
+    errEl.classList.remove('show');
+    const emailErr = validateAuthField('bind-email');
+    if (emailErr) {
+      errEl.textContent = emailErr;
+      errEl.classList.add('show');
+      document.getElementById('bind-email').focus();
+      return;
+    }
+    const email = document.getElementById('bind-email').value.trim().toLowerCase();
+    const currentPassword = document.getElementById('bind-cur-pw').value;
+    if (S.email && S.emailVerified && !currentPassword) {
+      errEl.textContent = 'Enter your current password to change your email address.';
+      errEl.classList.add('show');
+      document.getElementById('bind-cur-pw').focus();
+      return;
+    }
+
+    const btn = document.getElementById('bind-send-btn');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const res = await api('POST', '/api/auth/email/request-otp', { email, currentPassword });
+      bindOtpChallengeId = res.challengeId;
+      document.getElementById('bind-otp-sub').textContent =
+        `Enter the 6-digit verification code sent to ${res.maskedEmail || email}.`;
+      document.getElementById('bind-otp-code').value = '';
+      document.getElementById('bind-verify-err').classList.remove('show');
+      setEmailModalStep('verify');
+      document.getElementById('bind-otp-code').focus();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.add('show');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+  document.getElementById('bind-change-email-btn').addEventListener('click', () => {
+    document.getElementById('bind-verify-err').classList.remove('show');
+    setEmailModalStep('request');
+    document.getElementById('bind-email').focus();
+  });
+  document.getElementById('bind-otp-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('bind-verify-err');
+    errEl.classList.remove('show');
+    const code = document.getElementById('bind-otp-code').value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      errEl.textContent = 'Enter the 6-digit verification code from your email.';
+      errEl.classList.add('show');
+      document.getElementById('bind-otp-code').focus();
+      return;
+    }
+    if (!bindOtpChallengeId) {
+      errEl.textContent = 'Verification code expired. Please send a new code.';
+      errEl.classList.add('show');
+      return;
+    }
+    const btn = document.getElementById('bind-verify-btn');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Verifying…';
+    try {
+      const res = await api('POST', '/api/auth/email/verify-otp', {
+        challengeId: bindOtpChallengeId,
+        code,
+      });
+      bindOtpChallengeId = null;
+      S.email = res.email;
+      S.emailVerified = true;
+      S.needsEmailSetup = false;
+      closeModal('email-modal');
+      syncSettingsUI();
+      toast('Email verified! Future sign-ins will require an email code.', 'ok', 4000);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.add('show');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
 
   // Transaction & Account Modals
   document.getElementById('tx-form').addEventListener('submit', saveTx);
@@ -2618,8 +2953,7 @@ bindEventListeners();
   try {
     const me = await api('GET', '/api/auth/me');
     if (me.authenticated) {
-      csrfToken = me.csrfToken || '';
-      S.userId = me.userId;
+      applyAuthIdentity(me);
       await loadUserData();
       if (S.fetchErrors.settings) throw new Error(S.fetchErrors.settings);
       await afterSignInFlow();

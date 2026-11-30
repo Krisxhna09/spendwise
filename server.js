@@ -9,6 +9,7 @@
 const express = require('express');
 const session = require('express-session');
 const bcrypt = require('bcryptjs');
+const nodemailer = require('nodemailer');
 const { DatabaseSync } = require('node:sqlite');
 const path = require('path');
 const crypto = require('crypto');
@@ -43,6 +44,10 @@ const TX_SORT_DIRS = new Map([
 const DUMMY_HASH = '$2a$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW';
 const SALT_ROUNDS = 12;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_RESENDS = 3;
 
 /**
  * Parse a rupee input (number or string like "1,25,000.50" or "250.5")
@@ -192,6 +197,35 @@ function normalizeUserIdInput(s) {
 
 function validateUserId(s) {
   return typeof s === 'string' && /^[a-zA-Z0-9_]{3,30}$/.test(s);
+}
+
+function normalizeEmailInput(s) {
+  return typeof s === 'string' ? s.normalize('NFC').trim().toLowerCase() : '';
+}
+
+function validateEmail(s) {
+  return typeof s === 'string' && s.length >= 3 && s.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(s);
+}
+
+function maskEmail(email) {
+  const [local, domain] = String(email || '').split('@');
+  if (!local || !domain) return '';
+  const shown = local.length <= 2 ? local[0] : `${local.slice(0, 2)}${'*'.repeat(Math.min(local.length - 2, 4))}`;
+  return `${shown}@${domain}`;
+}
+
+function generateOtpCode() {
+  return String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+}
+
+function hashOtpCode(secret, challengeId, salt, code) {
+  return crypto.createHmac('sha256', secret).update(`${challengeId}:${salt}:${code}`).digest('hex');
+}
+
+function verifyOtpCodeHash(secret, challengeId, salt, code, expectedHex) {
+  const actual = Buffer.from(hashOtpCode(secret, challengeId, salt, code), 'hex');
+  const expected = Buffer.from(String(expectedHex || ''), 'hex');
+  return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
 }
 
 /** Required password rule: English letters & digits only, 8–72 chars (no spaces/special chars). */
@@ -368,11 +402,13 @@ function initDatabase(db) {
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id       TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-      password_hash TEXT    NOT NULL,
-      created_at    TEXT    NOT NULL DEFAULT (datetime('now')),
-      updated_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id        TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+      email          TEXT    COLLATE NOCASE,
+      email_verified INTEGER NOT NULL DEFAULT 0,
+      password_hash  TEXT    NOT NULL,
+      created_at     TEXT    NOT NULL DEFAULT (datetime('now')),
+      updated_at     TEXT    NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -381,6 +417,23 @@ function initDatabase(db) {
       expire INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_expire ON sessions(expire);
+
+    CREATE TABLE IF NOT EXISTS email_otps (
+      id            TEXT    PRIMARY KEY,
+      purpose       TEXT    NOT NULL CHECK(purpose IN ('register', 'login', 'bind_email')),
+      user_pk       INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      user_id       TEXT,
+      password_hash TEXT,
+      email         TEXT    NOT NULL COLLATE NOCASE,
+      code_salt     TEXT    NOT NULL,
+      code_hash     TEXT    NOT NULL,
+      attempts      INTEGER NOT NULL DEFAULT 0,
+      resends       INTEGER NOT NULL DEFAULT 0,
+      last_sent_at  INTEGER NOT NULL,
+      expires_at    INTEGER NOT NULL,
+      created_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_email_otps_expires ON email_otps(expires_at);
 
     CREATE TABLE IF NOT EXISTS categories (
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -392,6 +445,16 @@ function initDatabase(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_cats_user ON categories(user_pk, sort_order);
   `);
+
+  // Safe migration for existing databases created before email verification columns existed
+  const uCols = new Set(db.prepare('PRAGMA table_info(users)').all().map(c => c.name));
+  if (!uCols.has('email')) {
+    db.exec('ALTER TABLE users ADD COLUMN email TEXT COLLATE NOCASE');
+  }
+  if (!uCols.has('email_verified')) {
+    db.exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0');
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email COLLATE NOCASE) WHERE email IS NOT NULL');
 
   // Settings table (check if legacy schema exists)
   const settingsTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='settings'").get();
@@ -755,9 +818,15 @@ function createApp(options = {}) {
     next();
   });
 
+  // Prune expired email OTP challenges periodically
+  const otpPruneTimer = setInterval(() => {
+    try { db.prepare('DELETE FROM email_otps WHERE expires_at <= ?').run(Date.now()); } catch {}
+  }, 15 * 60 * 1000);
+  if (typeof otpPruneTimer.unref === 'function') otpPruneTimer.unref();
+
   // Rate limiters
   const apiLimitCfg = options.apiRateLimit || { windowMs: 60_000, max: 120 };
-  const authLimitCfg = options.authRateLimit || { windowMs: 15 * 60_000, max: 10 };
+  const authLimitCfg = options.authRateLimit || { windowMs: 15 * 60_000, max: 15 };
 
   if (!options.disableRateLimit) {
     const apiLimiter = createRateLimiter({
@@ -775,7 +844,127 @@ function createApp(options = {}) {
     app.use('/api', apiLimiter);
     app.use('/api/auth/login', authLimiter);
     app.use('/api/auth/register', authLimiter);
+    app.use('/api/auth/otp/verify', authLimiter);
+    app.use('/api/auth/otp/resend', authLimiter);
+    app.use('/api/auth/email/request-otp', authLimiter);
+    app.use('/api/auth/email/verify-otp', authLimiter);
     app.use('/api/auth/account', authLimiter);
+  }
+
+  let cachedSmtpTransport = null;
+  function getSmtpTransport() {
+    if (cachedSmtpTransport) return cachedSmtpTransport;
+    const host = options.smtpHost ?? process.env.SMTP_HOST;
+    const user = options.smtpUser ?? process.env.SMTP_USER;
+    const pass = options.smtpPass ?? process.env.SMTP_PASS;
+    if (!host || !user || !pass) return null;
+    const port = Number(options.smtpPort ?? process.env.SMTP_PORT ?? 587);
+    const secure = options.smtpSecure !== undefined
+      ? Boolean(options.smtpSecure)
+      : (process.env.SMTP_SECURE === 'true' || port === 465);
+    cachedSmtpTransport = nodemailer.createTransport({
+      host,
+      port,
+      secure,
+      auth: { user, pass },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
+    });
+    return cachedSmtpTransport;
+  }
+
+  async function sendOtpEmail({ to, code, purpose, userId }) {
+    const purposeText = purpose === 'register'
+      ? 'Confirm your email address'
+      : purpose === 'bind_email'
+        ? 'Confirm your email address'
+        : 'Sign-in verification';
+    const subject = `SpendWise — ${purposeText} (${code})`;
+    const text = [
+      `Your SpendWise 6-digit verification code is: ${code}`,
+      '',
+      'This code expires in 10 minutes.',
+      `Requested for account: ${userId}`,
+      'If you did not request this code, you can safely ignore this email.',
+    ].join('\n');
+
+    if (typeof options.sendMail === 'function') {
+      await options.sendMail({ to, code, purpose, userId, subject, text });
+      return { transport: 'custom' };
+    }
+
+    const resendApiKey = options.resendApiKey ?? process.env.RESEND_API_KEY;
+    const emailFrom = options.emailFrom ?? process.env.EMAIL_FROM ?? process.env.SMTP_FROM;
+    if (resendApiKey) {
+      if (!emailFrom) {
+        logEvent('error', 'auth.otp.config_missing', { provider: 'resend', missing: 'EMAIL_FROM' });
+        const err = new Error('Email sender (EMAIL_FROM) is not configured.');
+        err.status = 503;
+        throw err;
+      }
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ from: emailFrom, to: [to], subject, text }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        const bodyTxt = await res.text().catch(() => '');
+        logEvent('error', 'auth.otp.resend_error', { status: res.status, body: bodyTxt.slice(0, 200) });
+        const err = new Error('Could not send verification email. Please try again shortly.');
+        err.status = 502;
+        throw err;
+      }
+      return { transport: 'resend' };
+    }
+
+    const smtp = getSmtpTransport();
+    if (smtp) {
+      const fromAddr = emailFrom || options.smtpUser || process.env.SMTP_USER;
+      await smtp.sendMail({ from: fromAddr, to, subject, text });
+      return { transport: 'smtp' };
+    }
+
+    if (process.env.NODE_ENV !== 'production') {
+      if (!options.quiet) {
+        console.log(`\n[DEV EMAIL OTP] purpose=${purpose} userId=${userId} to=${to} code=${code}\n`);
+      }
+      return { transport: 'dev-console' };
+    }
+
+    logEvent('error', 'auth.otp.config_missing', { reason: 'no_email_provider_in_production' });
+    const err = new Error('Email delivery is not configured on the server (set RESEND_API_KEY + EMAIL_FROM or SMTP_*).');
+    err.status = 503;
+    throw err;
+  }
+
+  async function issueOtpChallenge({ purpose, userPk = null, userId = null, passwordHash = null, email }) {
+    const challengeId = crypto.randomUUID();
+    const code = generateOtpCode();
+    const salt = crypto.randomBytes(16).toString('hex');
+    const codeHash = hashOtpCode(sessionSecret, challengeId, salt, code);
+    const now = Date.now();
+    const expiresAt = now + OTP_TTL_MS;
+
+    db.prepare(`
+      INSERT INTO email_otps (
+        id, purpose, user_pk, user_id, password_hash, email, code_salt, code_hash,
+        attempts, resends, last_sent_at, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+    `).run(challengeId, purpose, userPk, userId, passwordHash, email, salt, codeHash, now, expiresAt, now);
+
+    try {
+      await sendOtpEmail({ to: email, code, purpose, userId });
+    } catch (err) {
+      try { db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId); } catch {}
+      throw err;
+    }
+
+    return { challengeId, expiresAt };
   }
 
   function ensureCsrfToken(req) {
@@ -824,24 +1013,39 @@ function createApp(options = {}) {
     if (!req.session || !req.session.userPk) {
       return res.json({ authenticated: false });
     }
-    const user = db.prepare('SELECT id, user_id FROM users WHERE id = ?').get(req.session.userPk);
+    const user = db.prepare('SELECT id, user_id, email, email_verified FROM users WHERE id = ?').get(req.session.userPk);
     if (!user) {
       req.session.destroy(() => {});
       return res.json({ authenticated: false });
     }
     const csrfToken = ensureCsrfToken(req);
-    res.json({ authenticated: true, userId: user.user_id, csrfToken });
+    const emailVerified = user.email_verified === 1 && Boolean(user.email);
+    res.json({
+      authenticated: true,
+      userId: user.user_id,
+      email: user.email || null,
+      emailVerified,
+      needsEmailSetup: !emailVerified,
+      csrfToken,
+    });
   });
 
   app.post('/api/auth/register', async (req, res) => {
     try {
       const userId = normalizeUserIdInput(req.body?.userId);
+      const email = normalizeEmailInput(req.body?.email);
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
       if (!validateUserId(userId)) {
         logEvent('warn', 'auth.register.rejected', { reason: 'invalid_user_id', ip: getClientIp(req) });
         return res.status(400).json({
           error: 'User ID must be 3–30 characters using only letters, numbers, or underscores.',
+        });
+      }
+      if (!validateEmail(email)) {
+        logEvent('warn', 'auth.register.rejected', { reason: 'invalid_email', ip: getClientIp(req) });
+        return res.status(400).json({
+          error: 'Enter a valid email address.',
         });
       }
       if (!validatePassword(password)) {
@@ -856,40 +1060,41 @@ function createApp(options = {}) {
         logEvent('warn', 'auth.register.rejected', { reason: 'duplicate_user_id', userId, ip: getClientIp(req) });
         return res.status(409).json({ error: 'That user ID is already taken. Please choose another.' });
       }
+      const emailTaken = db.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE').get(email);
+      if (emailTaken) {
+        logEvent('warn', 'auth.register.rejected', { reason: 'duplicate_email', ip: getClientIp(req) });
+        return res.status(409).json({ error: 'An account with that email address already exists.' });
+      }
 
       const hash = await bcrypt.hash(password, SALT_ROUNDS);
 
-      let newPk;
-      try {
-        newPk = withTransaction(() => {
-          const r = db.prepare('INSERT INTO users (user_id, password_hash) VALUES (?, ?)').run(userId, hash);
-          const pk = Number(r.lastInsertRowid);
-          db.prepare("INSERT INTO settings (user_pk, setup_done, currency, limit_paise, balance_paise) VALUES (?, 0, 'INR', ?, 0)").run(pk, DEFAULT_LIMIT_PAISE);
-          const ins = db.prepare('INSERT INTO categories (user_pk, name, sort_order) VALUES (?, ?, ?)');
-          DEFAULT_CATEGORIES.forEach((c, i) => ins.run(pk, c, i));
-          return pk;
-        });
-      } catch (err) {
-        if (String(err.message).includes('UNIQUE')) {
-          const raceTaken = db.prepare('SELECT id FROM users WHERE user_id = ? COLLATE NOCASE').get(userId);
-          if (raceTaken) {
-            return res.status(409).json({ error: 'That user ID is already taken. Please choose another.' });
-          }
-        }
-        throw err;
+      if (req.session?.pendingAuth?.challengeId) {
+        db.prepare('DELETE FROM email_otps WHERE id = ?').run(req.session.pendingAuth.challengeId);
       }
 
-      req.session.regenerate(err => {
-        if (err) return res.status(500).json({ error: 'Could not start session.' });
-        req.session.userPk = newPk;
-        req.session.userId = userId;
-        const csrfToken = ensureCsrfToken(req);
-        logEvent('info', 'auth.register.success', { userPk: newPk, userId, ip: getClientIp(req) });
-        res.status(201).json({ ok: true, userId, csrfToken });
+      const { challengeId } = await issueOtpChallenge({
+        purpose: 'register',
+        userId,
+        passwordHash: hash,
+        email,
+      });
+
+      req.session.pendingAuth = { challengeId, purpose: 'register' };
+      req.session.save(saveErr => {
+        if (saveErr) return res.status(500).json({ error: 'Could not start verification session.' });
+        logEvent('info', 'auth.register.otp_sent', { userId, ip: getClientIp(req) });
+        res.status(202).json({
+          ok: true,
+          otpRequired: true,
+          purpose: 'register',
+          challengeId,
+          maskedEmail: maskEmail(email),
+          expiresInSec: Math.round(OTP_TTL_MS / 1000),
+        });
       });
     } catch (e) {
       logEvent('error', 'auth.register.error', { message: e.message, ip: getClientIp(req) });
-      res.status(500).json({ error: 'Server error. Please try again.' });
+      res.status(e.status || 500).json({ error: e.status ? e.message : 'Server error. Please try again.' });
     }
   });
 
@@ -903,7 +1108,9 @@ function createApp(options = {}) {
         return res.status(401).json({ error: 'Invalid user ID or password.' });
       }
 
-      const user = db.prepare('SELECT id, user_id, password_hash FROM users WHERE user_id = ? COLLATE NOCASE').get(userId);
+      const user = db.prepare(
+        'SELECT id, user_id, email, email_verified, password_hash FROM users WHERE user_id = ? COLLATE NOCASE'
+      ).get(userId);
 
       let match = false;
       try {
@@ -917,16 +1124,372 @@ function createApp(options = {}) {
         return res.status(401).json({ error: 'Invalid user ID or password.' });
       }
 
+      // Legacy accounts created before email was introduced can sign in once and are prompted to bind an email
+      const hasVerifiedEmail = Boolean(user.email) && user.email_verified === 1;
+      if (!hasVerifiedEmail) {
+        req.session.regenerate(err => {
+          if (err) return res.status(500).json({ error: 'Could not start session.' });
+          req.session.userPk = Number(user.id);
+          req.session.userId = user.user_id;
+          const csrfToken = ensureCsrfToken(req);
+          logEvent('info', 'auth.login.legacy_no_email', { userPk: Number(user.id), userId: user.user_id, ip: getClientIp(req) });
+          res.json({
+            ok: true,
+            otpRequired: false,
+            userId: user.user_id,
+            email: user.email || null,
+            emailVerified: false,
+            needsEmailSetup: true,
+            csrfToken,
+          });
+        });
+        return;
+      }
+
+      if (req.session?.pendingAuth?.challengeId) {
+        db.prepare('DELETE FROM email_otps WHERE id = ?').run(req.session.pendingAuth.challengeId);
+      }
+
+      const { challengeId } = await issueOtpChallenge({
+        purpose: 'login',
+        userPk: Number(user.id),
+        userId: user.user_id,
+        email: user.email,
+      });
+
+      req.session.pendingAuth = { challengeId, purpose: 'login' };
+      req.session.save(saveErr => {
+        if (saveErr) return res.status(500).json({ error: 'Could not start verification session.' });
+        logEvent('info', 'auth.login.otp_sent', { userPk: Number(user.id), userId: user.user_id, ip: getClientIp(req) });
+        res.json({
+          ok: true,
+          otpRequired: true,
+          purpose: 'login',
+          challengeId,
+          maskedEmail: maskEmail(user.email),
+          expiresInSec: Math.round(OTP_TTL_MS / 1000),
+        });
+      });
+    } catch (e) {
+      logEvent('error', 'auth.login.error', { message: e.message, ip: getClientIp(req) });
+      res.status(e.status || 500).json({ error: e.status ? e.message : 'Server error. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/otp/verify', (req, res) => {
+    try {
+      const challengeId = sanitize(req.body?.challengeId, 80);
+      const code = sanitize(req.body?.code, 16);
+      const pending = req.session?.pendingAuth;
+
+      if (!pending || !challengeId || pending.challengeId !== challengeId) {
+        logEvent('warn', 'auth.otp.rejected', { reason: 'missing_or_mismatched_session', ip: getClientIp(req) });
+        return res.status(401).json({ error: 'Verification session expired. Please start again.' });
+      }
+      if (!/^\d{6}$/.test(code)) {
+        return res.status(400).json({ error: 'Enter the 6-digit verification code from your email.' });
+      }
+
+      const row = db.prepare('SELECT * FROM email_otps WHERE id = ?').get(challengeId);
+      if (!row || (row.purpose !== 'register' && row.purpose !== 'login')) {
+        delete req.session.pendingAuth;
+        return res.status(400).json({ error: 'Verification code is invalid or already used.' });
+      }
+      if (Date.now() > row.expires_at) {
+        db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+        return res.status(400).json({ error: 'That verification code expired. Request a new code.' });
+      }
+      if (row.attempts >= OTP_MAX_ATTEMPTS) {
+        db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+        delete req.session.pendingAuth;
+        return res.status(429).json({ error: 'Too many wrong codes entered. Please sign in again.' });
+      }
+
+      if (!verifyOtpCodeHash(sessionSecret, row.id, row.code_salt, code, row.code_hash)) {
+        const nextAttempts = row.attempts + 1;
+        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+          db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+          delete req.session.pendingAuth;
+          logEvent('warn', 'auth.otp.max_attempts', { purpose: row.purpose, ip: getClientIp(req) });
+          return res.status(429).json({ error: 'Too many wrong codes entered. Please sign in again.' });
+        }
+        db.prepare('UPDATE email_otps SET attempts = ? WHERE id = ?').run(nextAttempts, challengeId);
+        logEvent('warn', 'auth.otp.mismatch', { purpose: row.purpose, attempts: nextAttempts, ip: getClientIp(req) });
+        return res.status(401).json({ error: "That code doesn't match. Check it and try again." });
+      }
+
+      if (row.purpose === 'register') {
+        let newPk;
+        try {
+          newPk = withTransaction(() => {
+            const raceUid = db.prepare('SELECT id FROM users WHERE user_id = ? COLLATE NOCASE').get(row.user_id);
+            if (raceUid) {
+              const e = new Error('That user ID is already taken. Please choose another.');
+              e.status = 409;
+              throw e;
+            }
+            const raceEmail = db.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE').get(row.email);
+            if (raceEmail) {
+              const e = new Error('An account with that email address already exists.');
+              e.status = 409;
+              throw e;
+            }
+            const r = db.prepare(
+              'INSERT INTO users (user_id, email, email_verified, password_hash) VALUES (?, ?, 1, ?)'
+            ).run(row.user_id, row.email, row.password_hash);
+            const pk = Number(r.lastInsertRowid);
+            db.prepare("INSERT INTO settings (user_pk, setup_done, currency, limit_paise, balance_paise) VALUES (?, 0, 'INR', ?, 0)").run(pk, DEFAULT_LIMIT_PAISE);
+            const ins = db.prepare('INSERT INTO categories (user_pk, name, sort_order) VALUES (?, ?, ?)');
+            DEFAULT_CATEGORIES.forEach((c, i) => ins.run(pk, c, i));
+            db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+            return pk;
+          });
+        } catch (err) {
+          if (err.status) return res.status(err.status).json({ error: err.message });
+          if (String(err.message).includes('UNIQUE')) {
+            return res.status(409).json({ error: 'Account user ID or email is already registered.' });
+          }
+          throw err;
+        }
+
+        req.session.regenerate(err => {
+          if (err) return res.status(500).json({ error: 'Could not start session.' });
+          req.session.userPk = newPk;
+          req.session.userId = row.user_id;
+          const csrfToken = ensureCsrfToken(req);
+          logEvent('info', 'auth.register.success', { userPk: newPk, userId: row.user_id, ip: getClientIp(req) });
+          res.status(201).json({
+            ok: true,
+            userId: row.user_id,
+            email: row.email,
+            emailVerified: true,
+            needsEmailSetup: false,
+            csrfToken,
+          });
+        });
+        return;
+      }
+
+      // purpose === 'login'
+      const user = db.prepare('SELECT id, user_id, email FROM users WHERE id = ?').get(row.user_pk);
+      db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+      if (!user) {
+        delete req.session.pendingAuth;
+        return res.status(401).json({ error: 'Account not found.' });
+      }
+
       req.session.regenerate(err => {
         if (err) return res.status(500).json({ error: 'Could not start session.' });
         req.session.userPk = Number(user.id);
         req.session.userId = user.user_id;
         const csrfToken = ensureCsrfToken(req);
         logEvent('info', 'auth.login.success', { userPk: Number(user.id), userId: user.user_id, ip: getClientIp(req) });
-        res.json({ ok: true, userId: user.user_id, csrfToken });
+        res.json({
+          ok: true,
+          userId: user.user_id,
+          email: user.email,
+          emailVerified: true,
+          needsEmailSetup: false,
+          csrfToken,
+        });
       });
     } catch (e) {
-      logEvent('error', 'auth.login.error', { message: e.message, ip: getClientIp(req) });
+      logEvent('error', 'auth.otp.verify_error', { message: e.message, ip: getClientIp(req) });
+      res.status(500).json({ error: 'Server error. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/otp/resend', async (req, res) => {
+    try {
+      const challengeId = sanitize(req.body?.challengeId, 80);
+      const pending = req.session?.pendingAuth;
+      if (!pending || !challengeId || pending.challengeId !== challengeId) {
+        return res.status(401).json({ error: 'Verification session expired. Please start again.' });
+      }
+
+      const row = db.prepare('SELECT * FROM email_otps WHERE id = ?').get(challengeId);
+      if (!row || (row.purpose !== 'register' && row.purpose !== 'login')) {
+        delete req.session.pendingAuth;
+        return res.status(400).json({ error: 'Verification challenge not found. Please start again.' });
+      }
+      if (row.resends >= OTP_MAX_RESENDS) {
+        return res.status(429).json({ error: 'Resend limit reached. Please sign in again for a fresh code.' });
+      }
+      const elapsed = Date.now() - row.last_sent_at;
+      if (elapsed < OTP_RESEND_COOLDOWN_MS) {
+        const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsed) / 1000);
+        return res.status(429).json({ error: `Please wait ${waitSec} seconds before requesting another code.` });
+      }
+
+      const nextCode = generateOtpCode();
+      const nextSalt = crypto.randomBytes(16).toString('hex');
+      const nextHash = hashOtpCode(sessionSecret, row.id, nextSalt, nextCode);
+      const now = Date.now();
+      const nextExpiresAt = now + OTP_TTL_MS;
+
+      await sendOtpEmail({
+        to: row.email,
+        code: nextCode,
+        purpose: row.purpose,
+        userId: row.user_id || 'SpendWise',
+      });
+
+      db.prepare(`
+        UPDATE email_otps SET
+          code_salt    = ?,
+          code_hash    = ?,
+          attempts     = 0,
+          resends      = resends + 1,
+          last_sent_at = ?,
+          expires_at   = ?
+        WHERE id = ?
+      `).run(nextSalt, nextHash, now, nextExpiresAt, row.id);
+
+      logEvent('info', 'auth.otp.resent', { purpose: row.purpose, ip: getClientIp(req) });
+      res.json({
+        ok: true,
+        maskedEmail: maskEmail(row.email),
+        expiresInSec: Math.round(OTP_TTL_MS / 1000),
+      });
+    } catch (e) {
+      logEvent('error', 'auth.otp.resend_error', { message: e.message, ip: getClientIp(req) });
+      res.status(e.status || 500).json({ error: e.status ? e.message : 'Server error. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/otp/cancel', (req, res) => {
+    const challengeId = req.session?.pendingAuth?.challengeId;
+    if (challengeId) {
+      try { db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId); } catch {}
+    }
+    if (req.session) {
+      delete req.session.pendingAuth;
+      req.session.save(() => res.json({ ok: true }));
+    } else {
+      res.json({ ok: true });
+    }
+  });
+
+  app.post('/api/auth/email/request-otp', requireAuth, requireCsrf, async (req, res) => {
+    try {
+      const email = normalizeEmailInput(req.body?.email);
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+
+      if (!validateEmail(email)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' });
+      }
+
+      const user = db.prepare('SELECT id, user_id, email, email_verified, password_hash FROM users WHERE id = ?').get(req.session.userPk);
+      if (!user) return res.status(404).json({ error: 'Account not found.' });
+
+      if (user.email && user.email_verified === 1) {
+        const pwMatch = currentPassword ? await bcrypt.compare(currentPassword, user.password_hash) : false;
+        if (!pwMatch) {
+          return res.status(403).json({ error: 'Enter your current password to change your email address.' });
+        }
+      }
+
+      const emailTaken = db.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?').get(email, user.id);
+      if (emailTaken) {
+        return res.status(409).json({ error: 'An account with that email address already exists.' });
+      }
+
+      const recentBind = db.prepare(
+        "SELECT id, last_sent_at FROM email_otps WHERE user_pk = ? AND purpose = 'bind_email' ORDER BY last_sent_at DESC LIMIT 1"
+      ).get(user.id);
+      if (recentBind && Date.now() - recentBind.last_sent_at < OTP_RESEND_COOLDOWN_MS) {
+        const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - recentBind.last_sent_at)) / 1000);
+        return res.status(429).json({ error: `Please wait ${waitSec} seconds before requesting another code.` });
+      }
+
+      db.prepare("DELETE FROM email_otps WHERE user_pk = ? AND purpose = 'bind_email'").run(user.id);
+
+      const { challengeId } = await issueOtpChallenge({
+        purpose: 'bind_email',
+        userPk: Number(user.id),
+        userId: user.user_id,
+        email,
+      });
+
+      logEvent('info', 'auth.email.otp_sent', { userPk: Number(user.id), ip: getClientIp(req) });
+      res.json({
+        ok: true,
+        challengeId,
+        maskedEmail: maskEmail(email),
+        expiresInSec: Math.round(OTP_TTL_MS / 1000),
+      });
+    } catch (e) {
+      logEvent('error', 'auth.email.request_error', { message: e.message, ip: getClientIp(req) });
+      res.status(e.status || 500).json({ error: e.status ? e.message : 'Server error. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/email/verify-otp', requireAuth, requireCsrf, (req, res) => {
+    try {
+      const challengeId = sanitize(req.body?.challengeId, 80);
+      const code = sanitize(req.body?.code, 16);
+      if (!challengeId || !/^\d{6}$/.test(code)) {
+        return res.status(400).json({ error: 'Enter the 6-digit verification code from your email.' });
+      }
+
+      const row = db.prepare('SELECT * FROM email_otps WHERE id = ? AND user_pk = ? AND purpose = ?').get(
+        challengeId,
+        req.session.userPk,
+        'bind_email'
+      );
+      if (!row) {
+        return res.status(400).json({ error: 'Verification code is invalid or expired. Request a new code.' });
+      }
+      if (Date.now() > row.expires_at) {
+        db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+        return res.status(400).json({ error: 'That verification code expired. Request a new code.' });
+      }
+      if (row.attempts >= OTP_MAX_ATTEMPTS) {
+        db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+        return res.status(429).json({ error: 'Too many wrong codes entered. Request a new code.' });
+      }
+
+      if (!verifyOtpCodeHash(sessionSecret, row.id, row.code_salt, code, row.code_hash)) {
+        const nextAttempts = row.attempts + 1;
+        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+          db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+          return res.status(429).json({ error: 'Too many wrong codes entered. Request a new code.' });
+        }
+        db.prepare('UPDATE email_otps SET attempts = ? WHERE id = ?').run(nextAttempts, challengeId);
+        return res.status(401).json({ error: "That code doesn't match. Check it and try again." });
+      }
+
+      try {
+        withTransaction(() => {
+          const emailTaken = db.prepare('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?').get(row.email, req.session.userPk);
+          if (emailTaken) {
+            const e = new Error('An account with that email address already exists.');
+            e.status = 409;
+            throw e;
+          }
+          db.prepare("UPDATE users SET email = ?, email_verified = 1, updated_at = datetime('now') WHERE id = ?").run(
+            row.email,
+            req.session.userPk
+          );
+          db.prepare('DELETE FROM email_otps WHERE id = ?').run(challengeId);
+        });
+      } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (String(err.message).includes('UNIQUE')) {
+          return res.status(409).json({ error: 'An account with that email address already exists.' });
+        }
+        throw err;
+      }
+
+      logEvent('info', 'auth.email.verified', { userPk: req.session.userPk, ip: getClientIp(req) });
+      res.json({
+        ok: true,
+        email: row.email,
+        emailVerified: true,
+        needsEmailSetup: false,
+      });
+    } catch (e) {
+      logEvent('error', 'auth.email.verify_error', { message: e.message, ip: getClientIp(req) });
       res.status(500).json({ error: 'Server error. Please try again.' });
     }
   });
@@ -1593,6 +2156,9 @@ module.exports = {
   createApp,
   validatePassword,
   validateUserId,
+  normalizeEmailInput,
+  validateEmail,
+  maskEmail,
   parseRupeesToPaise,
   paiseToDecimalString,
   sanitize,

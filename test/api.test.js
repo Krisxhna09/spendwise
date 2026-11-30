@@ -11,10 +11,11 @@ const bcrypt = require('bcryptjs');
 const { createApp, parseRupeesToPaise, paiseToDecimalString, sanitizeStoredText } = require('../server');
 
 class TestClient {
-  constructor(baseUrl) {
+  constructor(baseUrl, mailLog = null) {
     this.baseUrl = baseUrl;
     this.cookie = '';
     this.csrf = '';
+    this.mailLog = mailLog;
   }
 
   async req(method, urlPath, body) {
@@ -39,10 +40,34 @@ class TestClient {
     if (json && json.csrfToken) this.csrf = json.csrfToken;
     return { status: res.status, headers: res.headers, body: json, raw: text, setCookie };
   }
+
+  latestOtp(email, mailLog = this.mailLog) {
+    const list = (mailLog || sentEmails).filter(m => m.to.toLowerCase() === String(email).toLowerCase());
+    assert.ok(list.length > 0, `Expected OTP email sent to ${email}`);
+    return list[list.length - 1].code;
+  }
+
+  async registerWithOtp(userId, email, password, mailLog = this.mailLog) {
+    const step1 = await this.req('POST', '/api/auth/register', { userId, email, password });
+    assert.equal(step1.status, 202);
+    assert.equal(step1.body.otpRequired, true);
+    const code = this.latestOtp(email, mailLog);
+    const step2 = await this.req('POST', '/api/auth/otp/verify', { challengeId: step1.body.challengeId, code });
+    return { step1, step2 };
+  }
+
+  async loginWithOtp(userId, password, emailForOtp, mailLog = this.mailLog) {
+    const step1 = await this.req('POST', '/api/auth/login', { userId, password });
+    assert.equal(step1.status, 200);
+    if (!step1.body.otpRequired) return step1;
+    const code = this.latestOtp(emailForOtp, mailLog);
+    return this.req('POST', '/api/auth/otp/verify', { challengeId: step1.body.challengeId, code });
+  }
 }
 
 let tmpDir, server, baseUrl, db;
 const capturedLogs = [];
+const sentEmails = [];
 
 test.before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spendwise-inr-test-'));
@@ -50,9 +75,10 @@ test.before(async () => {
     dataDir: tmpDir,
     dbPath: path.join(tmpDir, 'test.db'),
     sessionSecret: 'test-secret-key-at-least-32-chars-long',
-    authRateLimit: { windowMs: 60_000, max: 50 },
+    authRateLimit: { windowMs: 60_000, max: 100 },
     apiRateLimit: { windowMs: 60_000, max: 300 },
     logger: (entry) => capturedLogs.push(entry),
+    sendMail: async (msg) => sentEmails.push(msg),
   });
   db = created.db;
   server = http.createServer(created.app);
@@ -130,28 +156,56 @@ test('security headers, strict script CSP, external JS, and zero inline handlers
   assert.equal(publicFiles.some(f => /\.db(?:-wal|-shm)?$/i.test(f)), false);
 });
 
-test('user ID and password rules reject invalid IDs, spaces, special chars, and short passwords', async () => {
+test('exportCSV csvCell neutralizes spreadsheet formula injection triggers while preserving normal values', async () => {
+  const vm = require('node:vm');
+  const appSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const match = /function csvCell\([\s\S]*?\n\}/.exec(appSrc);
+  assert.ok(match, 'csvCell helper must exist in public/app.js');
+  const csvCell = vm.runInNewContext(`(${match[0]})`, Object.create(null));
+
+  assert.equal(csvCell('=1+1'), `"'=1+1"`);
+  assert.equal(csvCell('+CMD|"/C calc"!A0'), `"'+CMD|""/C calc""!A0"`);
+  assert.equal(csvCell('-2+3'), `"'-2+3"`);
+  assert.equal(csvCell('@SUM(1,1)'), `"'@SUM(1,1)"`);
+  assert.equal(csvCell('\t=1+1'), `"'\t=1+1"`);
+  assert.equal(csvCell('\r=1+1'), `"'\r=1+1"`);
+  assert.equal(csvCell('  =1+1'), `"'  =1+1"`);
+  assert.equal(csvCell('250.50'), `"250.50"`);
+  assert.equal(csvCell('Lunch "special"'), `"Lunch ""special"""`);
+});
+
+test('user ID, email, and password rules reject invalid IDs, invalid emails, spaces, special chars, and short passwords', async () => {
   const c = new TestClient(baseUrl);
   const badUserIds = ['ab', 'bad user', 'bad-name', 'user@1', 'alice\x00', 'a'.repeat(31), ''];
   for (const uid of badUserIds) {
-    const r = await c.req('POST', '/api/auth/register', { userId: uid, password: 'ValidPass123' });
+    const r = await c.req('POST', '/api/auth/register', { userId: uid, email: 'valid@example.com', password: 'ValidPass123' });
+    assert.equal(r.status, 400);
+  }
+  const badEmails = ['', 'plainstring', 'user@domain', 'a@b.c', 'bad <x>@example.com', 'has space@example.com'];
+  for (const email of badEmails) {
+    const r = await c.req('POST', '/api/auth/register', { userId: 'ruleuser', email, password: 'ValidPass123' });
     assert.equal(r.status, 400);
   }
   const badPasswords = ['short1A', 'Pass word1', 'Pass@1234', 'Pass_1234', 'Pass-1234', 'Pass!1234', 'Пароль1234', 'a'.repeat(73), ''];
   for (const pw of badPasswords) {
-    const r = await c.req('POST', '/api/auth/register', { userId: 'ruleuser', password: pw });
+    const r = await c.req('POST', '/api/auth/register', { userId: 'ruleuser', email: 'valid@example.com', password: pw });
     assert.equal(r.status, 400);
   }
 });
 
-test('registration, unique user ID, bcrypt hashing, and INR-only enforcement', async () => {
+test('registration, email OTP verification, unique user ID/email, bcrypt hashing, and INR-only enforcement', async () => {
   const c = new TestClient(baseUrl);
-  const r1 = await c.req('POST', '/api/auth/register', { userId: 'Aarav01', password: 'Alpha99Password' });
+  const { step1, step2: r1 } = await c.registerWithOtp('Aarav01', 'Aarav@Example.com', 'Alpha99Password');
+  assert.equal(step1.body.maskedEmail, 'aa***@example.com');
   assert.equal(r1.status, 201);
   assert.ok(r1.body.csrfToken);
+  assert.equal(r1.body.email, 'aarav@example.com');
+  assert.equal(r1.body.emailVerified, true);
 
-  const storedUser = db.prepare('SELECT password_hash FROM users WHERE user_id = ?').get('Aarav01');
+  const storedUser = db.prepare('SELECT email, email_verified, password_hash FROM users WHERE user_id = ?').get('Aarav01');
   assert.ok(storedUser);
+  assert.equal(storedUser.email, 'aarav@example.com');
+  assert.equal(storedUser.email_verified, 1);
   assert.match(storedUser.password_hash, /^\$2[aby]\$12\$/);
   assert.equal(bcrypt.compareSync('Alpha99Password', storedUser.password_hash), true);
 
@@ -176,20 +230,26 @@ test('registration, unique user ID, bcrypt hashing, and INR-only enforcement', a
   });
   assert.equal(badDecTx.status, 400);
 
-  // Duplicate user ID rejected
+  // Duplicate user ID and duplicate email rejected
   const c2 = new TestClient(baseUrl);
-  const rDup = await c2.req('POST', '/api/auth/register', { userId: 'aarav01', password: 'Beta88Password' });
+  const rDup = await c2.req('POST', '/api/auth/register', { userId: 'aarav01', email: 'other@example.com', password: 'Beta88Password' });
   assert.equal(rDup.status, 409);
+  const rDupEmail = await c2.req('POST', '/api/auth/register', { userId: 'aarav02', email: 'aarav@example.com', password: 'Beta88Password' });
+  assert.equal(rDupEmail.status, 409);
 
-  // Security logs must never contain plaintext passwords
+  // Security logs must never contain plaintext passwords or OTP codes
   const serializedLogs = JSON.stringify(capturedLogs);
   assert.equal(serializedLogs.includes('Alpha99Password'), false);
   assert.equal(serializedLogs.includes('Beta88Password'), false);
+  for (const m of sentEmails) {
+    assert.equal(serializedLogs.includes(m.code), false);
+  }
 });
 
 test('INR CRUD in exact paise, stored text sanitization, search/filters/sorting, and cross-device sync', async () => {
   const dev1 = new TestClient(baseUrl);
-  await dev1.req('POST', '/api/auth/login', { userId: 'Aarav01', password: 'Alpha99Password' });
+  const log1 = await dev1.loginWithOtp('Aarav01', 'Alpha99Password', 'aarav@example.com');
+  assert.equal(log1.status, 200);
 
   await dev1.req('PUT', '/api/settings', {
     setupDone: true,
@@ -243,7 +303,7 @@ test('INR CRUD in exact paise, stored text sanitization, search/filters/sorting,
 
   // Device 2 fresh login syncs exact paise
   const dev2 = new TestClient(baseUrl);
-  await dev2.req('POST', '/api/auth/login', { userId: 'Aarav01', password: 'Alpha99Password' });
+  await dev2.loginWithOtp('Aarav01', 'Alpha99Password', 'aarav@example.com');
   const s2 = await dev2.req('GET', '/api/settings');
   assert.equal(s2.body.limitPaise, 12500050);
   assert.equal(s2.body.balancePaise, 5000000);
@@ -275,7 +335,7 @@ test('INR CRUD in exact paise, stored text sanitization, search/filters/sorting,
 
 test('malformed JSON, non-object bodies, and oversized payloads return JSON errors', async () => {
   const c = new TestClient(baseUrl);
-  await c.req('POST', '/api/auth/login', { userId: 'Aarav01', password: 'Alpha99Password' });
+  await c.loginWithOtp('Aarav01', 'Alpha99Password', 'aarav@example.com');
 
   const badJsonRes = await fetch(baseUrl + '/api/transactions', {
     method: 'POST',
@@ -300,11 +360,11 @@ test('malformed JSON, non-object bodies, and oversized payloads return JSON erro
 
 test('cross-user isolation, SQL injection resilience, and CSRF', async () => {
   const aarav = new TestClient(baseUrl);
-  await aarav.req('POST', '/api/auth/login', { userId: 'Aarav01', password: 'Alpha99Password' });
+  await aarav.loginWithOtp('Aarav01', 'Alpha99Password', 'aarav@example.com');
   const aaravTx = (await aarav.req('GET', '/api/transactions')).body[0];
 
   const priya = new TestClient(baseUrl);
-  await priya.req('POST', '/api/auth/register', { userId: 'Priya02', password: 'PriyaPass99' });
+  await priya.registerWithOtp('Priya02', 'priya@example.com', 'PriyaPass99');
 
   assert.equal((await priya.req('GET', '/api/transactions')).body.length, 0);
   assert.equal((await priya.req('PUT', `/api/transactions/${aaravTx.id}`, { amountPaise: 100 })).status, 404);
@@ -339,7 +399,7 @@ test('cross-user isolation, SQL injection resilience, and CSRF', async () => {
 
 test('local import flags non-INR data for review instead of silently relabeling', async () => {
   const priya = new TestClient(baseUrl);
-  await priya.req('POST', '/api/auth/login', { userId: 'Priya02', password: 'PriyaPass99' });
+  await priya.loginWithOtp('Priya02', 'PriyaPass99', 'priya@example.com');
 
   const imp = await priya.req('POST', '/api/import', {
     transactions: [
@@ -461,15 +521,17 @@ test('rate limiting ignores forged X-Forwarded-For by default and production HTT
   // 3. Explicit trustProxy='loopback' behind TLS proxy enforces HTTPS, sets Secure cookie, and rate-limits
   const rlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spendwise-rl-'));
   const rlLogs = [];
+  const rlMails = [];
   const rlCreated = createApp({
     dataDir: rlDir,
     dbPath: path.join(rlDir, 'rl.db'),
     sessionSecret: 'rl-secret-key-at-least-32-characters-long',
-    authRateLimit: { windowMs: 60_000, max: 3 },
+    authRateLimit: { windowMs: 60_000, max: 5 },
     apiRateLimit: { windowMs: 60_000, max: 20 },
     enforceHttps: true,
     trustProxy: 'loopback',
     logger: (entry) => rlLogs.push(entry),
+    sendMail: async (msg) => rlMails.push(msg),
   });
   const rlServer = http.createServer(rlCreated.app);
   await new Promise(resolve => rlServer.listen(0, '127.0.0.1', resolve));
@@ -484,16 +546,25 @@ test('rate limiting ignores forged X-Forwarded-For by default and production HTT
     assert.equal(plainHttpRes.status, 403);
 
     // Registration over proxied HTTPS sets Secure attribute on sw.sid cookie
-    const regProxy = await fetch(rlUrl + '/api/auth/register', {
+    const regStep1 = await fetch(rlUrl + '/api/auth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10' },
-      body: JSON.stringify({ userId: 'proxyuser', password: 'ProxyPass99' }),
+      body: JSON.stringify({ userId: 'proxyuser', email: 'proxy@example.com', password: 'ProxyPass99' }),
     });
-    assert.equal(regProxy.status, 201);
-    const setCookies = regProxy.headers.getSetCookie ? regProxy.headers.getSetCookie() : [];
-    assert.ok(setCookies.some(c => c.startsWith('sw.sid=') && /;\s*Secure\b/i.test(c)));
+    assert.equal(regStep1.status, 202);
+    const regStep1Cookies = regStep1.headers.getSetCookie ? regStep1.headers.getSetCookie() : [];
+    assert.ok(regStep1Cookies.some(c => c.startsWith('sw.sid=') && /;\s*Secure\b/i.test(c)));
+    const regCookie = regStep1Cookies.find(c => c.startsWith('sw.sid=')).split(';')[0];
+    const regBody1 = await regStep1.json();
 
-    for (let i = 0; i < 2; i++) {
+    const regVerify = await fetch(rlUrl + '/api/auth/otp/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: regCookie, 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10' },
+      body: JSON.stringify({ challengeId: regBody1.challengeId, code: rlMails[0].code }),
+    });
+    assert.equal(regVerify.status, 201);
+
+    for (let i = 0; i < 3; i++) {
       const r = await fetch(rlUrl + '/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.10' },
@@ -577,15 +648,45 @@ test('legacy pre-INR SQLite schema migrates safely and flags non-INR rows', asyn
     rawDb.prepare("INSERT INTO transactions (id, user_pk, type, amount, currency, category, date, note) VALUES ('t-inr', 1, 'expense', 420.5, 'INR', 'Food', '2026-11-11', 'Thali')").run();
     rawDb.close();
 
-    const migrated = createApp({ dataDir: migDir, dbPath: migDbPath, sessionSecret: 'mig-secret-key-at-least-32-characters-long', quiet: true });
+    const migMails = [];
+    const migrated = createApp({
+      dataDir: migDir,
+      dbPath: migDbPath,
+      sessionSecret: 'mig-secret-key-at-least-32-characters-long',
+      quiet: true,
+      sendMail: async (msg) => migMails.push(msg),
+    });
     const migServer = http.createServer(migrated.app);
     await new Promise(resolve => migServer.listen(0, '127.0.0.1', resolve));
     const migUrl = `http://127.0.0.1:${migServer.address().port}`;
 
     try {
-      const client = new TestClient(migUrl);
+      const client = new TestClient(migUrl, migMails);
+      // Legacy user without email signs in once with password and is flagged needsEmailSetup=true
       const login = await client.req('POST', '/api/auth/login', { userId: 'LegacyUser', password: 'LegacyPass99' });
       assert.equal(login.status, 200);
+      assert.equal(login.body.otpRequired, false);
+      assert.equal(login.body.needsEmailSetup, true);
+
+      // Legacy user binds & verifies their email ID, after which sign-in requires Email OTP
+      const reqBind = await client.req('POST', '/api/auth/email/request-otp', { email: 'legacy@example.com' });
+      assert.equal(reqBind.status, 200);
+      const verBind = await client.req('POST', '/api/auth/email/verify-otp', {
+        challengeId: reqBind.body.challengeId,
+        code: migMails[migMails.length - 1].code,
+      });
+      assert.equal(verBind.status, 200);
+      assert.equal(verBind.body.emailVerified, true);
+
+      const client2 = new TestClient(migUrl, migMails);
+      const nextLogin1 = await client2.req('POST', '/api/auth/login', { userId: 'LegacyUser', password: 'LegacyPass99' });
+      assert.equal(nextLogin1.status, 200);
+      assert.equal(nextLogin1.body.otpRequired, true);
+      const nextLogin2 = await client2.req('POST', '/api/auth/otp/verify', {
+        challengeId: nextLogin1.body.challengeId,
+        code: migMails[migMails.length - 1].code,
+      });
+      assert.equal(nextLogin2.status, 200);
 
       const s = (await client.req('GET', '/api/settings')).body;
       assert.equal(s.currency, 'INR');
@@ -614,7 +715,7 @@ test('legacy pre-INR SQLite schema migrates safely and flags non-INR rows', asyn
 
 test('categories CRUD, transaction filters/sorting, and LIKE wildcard escaping', async () => {
   const kabir = new TestClient(baseUrl);
-  const reg = await kabir.req('POST', '/api/auth/register', { userId: 'Kabir03', password: 'KabirPass99' });
+  const { step2: reg } = await kabir.registerWithOtp('Kabir03', 'kabir@example.com', 'KabirPass99');
   assert.equal(reg.status, 201);
 
   assert.equal((await kabir.req('POST', '/api/categories', { name: '<script>x</script>' })).status, 400);
@@ -629,7 +730,7 @@ test('categories CRUD, transaction filters/sorting, and LIKE wildcard escaping',
 
   // Cross-user category deletion must fail with 404
   const priya = new TestClient(baseUrl);
-  await priya.req('POST', '/api/auth/login', { userId: 'Priya02', password: 'PriyaPass99' });
+  await priya.loginWithOtp('Priya02', 'PriyaPass99', 'priya@example.com');
   assert.equal((await priya.req('DELETE', `/api/categories/${cat.body.id}`)).status, 404);
 
   assert.equal((await kabir.req('DELETE', `/api/categories/${cat.body.id}`)).status, 200);
@@ -674,7 +775,7 @@ test('categories CRUD, transaction filters/sorting, and LIKE wildcard escaping',
 
 test('logout and account deletion enforce CSRF, password check, and cascade cleanup', async () => {
   const meera = new TestClient(baseUrl);
-  const reg = await meera.req('POST', '/api/auth/register', { userId: 'Meera03', password: 'MeeraPass99' });
+  const { step2: reg } = await meera.registerWithOtp('Meera03', 'meera@example.com', 'MeeraPass99');
   assert.equal(reg.status, 201);
 
   const tx = await meera.req('POST', '/api/transactions', {
@@ -698,7 +799,7 @@ test('logout and account deletion enforce CSRF, password check, and cascade clea
   assert.equal(logoutOk.status, 200);
   assert.equal((await meera.req('GET', '/api/auth/me')).body.authenticated, false);
 
-  const relogin = await meera.req('POST', '/api/auth/login', { userId: 'Meera03', password: 'MeeraPass99' });
+  const relogin = await meera.loginWithOtp('Meera03', 'MeeraPass99', 'meera@example.com');
   assert.equal(relogin.status, 200);
 
   const wrongPwDel = await meera.req('DELETE', '/api/auth/account', { password: 'WrongPassword1' });
@@ -709,6 +810,99 @@ test('logout and account deletion enforce CSRF, password check, and cascade clea
   assert.equal((await meera.req('GET', '/api/auth/me')).body.authenticated, false);
   assert.equal((await meera.req('POST', '/api/auth/login', { userId: 'Meera03', password: 'MeeraPass99' })).status, 401);
   assert.equal(db.prepare('SELECT id FROM users WHERE user_id = ?').get('Meera03'), undefined);
+});
+
+test('email OTP verification enforces pending isolation, 5-attempt lockout, resend cooldown, password check on email change, and production email config guard', async () => {
+  // 1. Unverified signup does not create user row or grant API access before OTP verification
+  const c1 = new TestClient(baseUrl);
+  const regStep1 = await c1.req('POST', '/api/auth/register', {
+    userId: 'OtpUser01',
+    email: 'otpuser@example.com',
+    password: 'OtpUserPass99',
+  });
+  assert.equal(regStep1.status, 202);
+  assert.equal(regStep1.body.otpRequired, true);
+  assert.equal(db.prepare('SELECT id FROM users WHERE user_id = ?').get('OtpUser01'), undefined);
+  assert.equal((await c1.req('GET', '/api/settings')).status, 401);
+
+  // Separate browser without pending cookie cannot verify someone else's challengeId
+  const attacker = new TestClient(baseUrl);
+  const realCode = c1.latestOtp('otpuser@example.com');
+  const hijackAttempt = await attacker.req('POST', '/api/auth/otp/verify', {
+    challengeId: regStep1.body.challengeId,
+    code: realCode,
+  });
+  assert.equal(hijackAttempt.status, 401);
+
+  // Immediate resend hits 30s cooldown
+  const earlyResend = await c1.req('POST', '/api/auth/otp/resend', { challengeId: regStep1.body.challengeId });
+  assert.equal(earlyResend.status, 429);
+
+  // 5 wrong attempts invalidates the challenge
+  for (let i = 0; i < 4; i++) {
+    const bad = await c1.req('POST', '/api/auth/otp/verify', { challengeId: regStep1.body.challengeId, code: '000000' });
+    assert.equal(bad.status, 401);
+  }
+  const fifthBad = await c1.req('POST', '/api/auth/otp/verify', { challengeId: regStep1.body.challengeId, code: '000000' });
+  assert.equal(fifthBad.status, 429);
+
+  // Even real code cannot be used after lockout invalidated challenge
+  const postLockout = await c1.req('POST', '/api/auth/otp/verify', { challengeId: regStep1.body.challengeId, code: realCode });
+  assert.equal(postLockout.status, 401);
+
+  // Fresh registration + valid OTP creates user
+  const { step2: regOk } = await c1.registerWithOtp('OtpUser01', 'otpuser@example.com', 'OtpUserPass99');
+  assert.equal(regOk.status, 201);
+
+  // Changing verified email requires current password
+  const badChange = await c1.req('POST', '/api/auth/email/request-otp', {
+    email: 'otpnew@example.com',
+    currentPassword: 'WrongPassword99',
+  });
+  assert.equal(badChange.status, 403);
+
+  const okChangeReq = await c1.req('POST', '/api/auth/email/request-otp', {
+    email: 'otpnew@example.com',
+    currentPassword: 'OtpUserPass99',
+  });
+  assert.equal(okChangeReq.status, 200);
+  const newCode = c1.latestOtp('otpnew@example.com');
+  const okChangeVerify = await c1.req('POST', '/api/auth/email/verify-otp', {
+    challengeId: okChangeReq.body.challengeId,
+    code: newCode,
+  });
+  assert.equal(okChangeVerify.status, 200);
+  assert.equal(okChangeVerify.body.email, 'otpnew@example.com');
+
+  // Production without RESEND_API_KEY or SMTP_* refuses to silently skip email delivery (503)
+  const prodDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spendwise-prodmail-'));
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  let prodApp, prodSrv;
+  try {
+    prodApp = createApp({
+      dataDir: prodDir,
+      dbPath: path.join(prodDir, 'prod.db'),
+      sessionSecret: 'prod-mail-secret-key-at-least-32-chars',
+      trustProxy: 'loopback',
+      quiet: true,
+    });
+    prodSrv = http.createServer(prodApp.app);
+    await new Promise(r => prodSrv.listen(0, '127.0.0.1', r));
+    const prodUrl = `http://127.0.0.1:${prodSrv.address().port}`;
+    const res503 = await fetch(prodUrl + '/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.20' },
+      body: JSON.stringify({ userId: 'ProdMail1', email: 'prod@example.com', password: 'ProdPassword9' }),
+    });
+    assert.equal(res503.status, 503);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prodSrv) await new Promise(r => prodSrv.close(r));
+    if (prodApp) prodApp.db.close();
+    fs.rmSync(prodDir, { recursive: true, force: true });
+  }
 });
 
 test('health endpoint allows internal HTTP probes in production and respects DATA_DIR/RAILWAY_VOLUME_MOUNT_PATH/DB_PATH', async () => {
