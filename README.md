@@ -1,6 +1,6 @@
 # SpendWise
 
-**Version:** `v2.1.0` · **Live Demo:** https://spendwise-production-krishna09.up.railway.app
+**Version:** `v3.0` · **Live Demo:** https://spendwise-production-krishna09.up.railway.app
 
 SpendWise is a security-hardened personal finance web app for tracking **Indian Rupee (`₹` / INR)** income, expenses, and budgets. All money values are stored in SQLite as exact integer **paise** (eliminating floating-point drift) and synced across devices behind server-side sessions and CSRF protection.
 
@@ -17,7 +17,7 @@ SpendWise is a security-hardened personal finance web app for tracking **Indian 
 
 ## Tech Stack
 
-- **Backend:** Node.js (`>=22.5.0`), Express (`^4.21.2`), `node:sqlite` (`DatabaseSync`), `express-session` backed by SQLite, `bcryptjs` (`SALT_ROUNDS = 12`)
+- **Backend:** Node.js (`>=22.5.0`), Express (`^4.21.2`), `node:sqlite` (`DatabaseSync`), `express-session` backed by SQLite, `bcryptjs` (`SALT_ROUNDS = 12`), `nodemailer` (`^10.6.2`) + Brevo/Resend HTTPS APIs
 - **Frontend:** Zero-build HTML/CSS/vanilla JS (`public/index.html`, `public/app.js`)
 - **Testing:** Built-in `node --test` integration & security suite (`test/api.test.js`)
 
@@ -27,8 +27,8 @@ SpendWise is a security-hardened personal finance web app for tracking **Indian 
 
 - **Exact Paise Storage:** All limits, balances, and transactions are validated and persisted as integer paise (`MAX_PAISE = 1e12`), rejecting >2 decimal places.
 - **Strict CSP & Safe DOM Rendering:** `script-src 'self'` with zero inline `<script>` tags or `on*` handlers; UI updates exclusively via `document.createElement` / `textContent` / `replaceChildren` (no `innerHTML`).
-- **Session & CSRF Controls:** `HttpOnly`, `SameSite=Strict`, environment-aware `Secure` cookies (`sw.sid`), CSRF tokens held in JS memory and validated via `crypto.timingSafeEqual`.
-- **SQL & Input Hardening:** Parameterized SQLite queries, strict identifier allowlists for sorting, text sanitization stripping HTML tags/control characters, prototype-key guards, and rate limiting on `/api` and `/api/auth/*`.
+- **Session, OTP & CSRF Controls:** `HttpOnly`, `SameSite=Strict`, environment-aware `Secure` cookies (`sw.sid`), CSRF tokens held in JS memory and validated via `crypto.timingSafeEqual`, plus HMAC-SHA256 salted 6-digit OTP challenges (`5`-attempt lockout, `30s` resend cooldown, session binding, fail-closed `503` in production if unconfigured).
+- **SQL & Input Hardening:** Parameterized SQLite queries, strict identifier allowlists for sorting, text sanitization stripping HTML tags/control characters, prototype-key guards, spreadsheet CSV formula-injection neutralization (`csvCell()`), and rate limiting on `/api` and `/api/auth/*`.
 
 ---
 
@@ -80,6 +80,11 @@ See `.env.example` for defaults:
 ---
 
 ## Changelog
+
+### `v3.0`
+- **Email OTP Authentication:** Required verified Email ID on account creation (`POST /api/auth/register` + `/api/auth/otp/verify`) and added 2-step 6-digit Email OTP verification on sign-in, backed by the `email_otps` SQLite challenge table (`10`-minute TTL, `5`-attempt lockout, `30s` resend cooldown, session binding).
+- **Multi-Provider Email Delivery:** Added HTTPS email delivery via **Brevo** (`BREVO_API_KEY`) and **Resend** (`RESEND_API_KEY`), SMTP fallback via `nodemailer` (`SMTP_*`), and non-production terminal OTP previews.
+- **Legacy Account Migration & Security:** Existing accounts without a verified email can sign in with password and verify an Email ID in-app or from Settings; hardened `exportCSV()` (`csvCell()`) against spreadsheet formula injection (CWE-1236).
 
 ### `v2.1.0`
 - Redesigned Login and Overview UI in `public/index.html` and `public/app.js` with light/dark `prefers-color-scheme` tokens, currency-note category swatches, a daily spending pace ruler with `Today` marker, right slide-over / mobile bottom-sheet transaction drawer, skeleton loading states, and updated error/accessibility behavior.
