@@ -1,6 +1,6 @@
 # SpendWise
 
-**Version:** `v3.0` · **Live Demo:** https://spendwise-production-krishna09.up.railway.app
+**Version:** `v3.1.0` · **Live Demo:** https://spendwise-production-krishna09.up.railway.app
 
 SpendWise is a security-hardened personal finance web app for tracking **Indian Rupee (`₹` / INR)** income, expenses, and budgets. All money values are stored in SQLite as exact integer **paise** (eliminating floating-point drift) and synced across devices behind server-side sessions and CSRF protection.
 
@@ -8,8 +8,8 @@ SpendWise is a security-hardened personal finance web app for tracking **Indian 
 
 ## Features
 
-- **Ledger Design System (`v2.1.0`):** Automatic light and dark theme via `prefers-color-scheme`, tabular numerals (`Intl.NumberFormat('en-IN')`), Indian currency-note category swatches, accessible focus outlines, and reduced-motion support.
-- **Email OTP Auth & Quick Setup:** Registration asks for a unique **Email ID** verified with a 6-digit OTP; sign-in uses User ID + Password followed by Email OTP (`BREVO_API_KEY`, `RESEND_API_KEY`, or `SMTP_*`, with console preview in local dev). Legacy accounts without an email can sign in once and verify an email ID right away. Includes the 4-step INR onboarding wizard and duplicate-safe legacy `spendwise_v2` import.
+- **Black & Grey Glass Design (`v3.1.0`):** Single black-and-grey theme with liquid-glass buttons (blurred translucent body, specular rim, pointer-following highlight), frosted mobile top bar and bottom nav, and scroll-based reveals for cards and transaction rows. Keeps tabular numerals (`Intl.NumberFormat('en-IN')`), Indian currency-note category swatches, accessible focus outlines, and a fade-only `prefers-reduced-motion` path.
+- **Email OTP Auth & Quick Setup:** Registration asks for a unique **Email ID** verified with a 6-digit OTP; sign-in uses User ID + Password followed by Email OTP (`BREVO_API_KEY`, `RESEND_API_KEY`, or `SMTP_*`, with console preview in local dev). Legacy accounts without an email can sign in once and verify an email ID right away. **Forgot user ID?** on the sign-in screen recovers a user ID via an image CAPTCHA plus a 6-digit code sent to the account's verified email. Includes the 4-step INR onboarding wizard and duplicate-safe legacy `spendwise_v2` import.
 - **Read-Only Overview Dashboard:** Current-period 4-tile KPI strip (`Balance`, `Income`, `Spent`, `Left` / `Over by`), daily spending pace headline, ruler budget bar with a `Today` elapsed-time marker, 5 newest period transactions linking to **Transactions**, and top-6 category bars.
 - **Transactions, Budgets & Reports:** Full CRUD via slide-over/bottom-sheet drawer, parameterized SQL search (`q`, type, category, date range, sorting, LIKE wildcard escaping), overall & per-category limits, period charts (Weekly / Monthly / Yearly), and CSV export.
 
@@ -28,6 +28,7 @@ SpendWise is a security-hardened personal finance web app for tracking **Indian 
 - **Exact Paise Storage:** All limits, balances, and transactions are validated and persisted as integer paise (`MAX_PAISE = 1e12`), rejecting >2 decimal places.
 - **Strict CSP & Safe DOM Rendering:** `script-src 'self'` with zero inline `<script>` tags or `on*` handlers; UI updates exclusively via `document.createElement` / `textContent` / `replaceChildren` (no `innerHTML`).
 - **Session, OTP & CSRF Controls:** `HttpOnly`, `SameSite=Strict`, environment-aware `Secure` cookies (`sw.sid`), CSRF tokens held in JS memory and validated via `crypto.timingSafeEqual`, plus HMAC-SHA256 salted 6-digit OTP challenges (`5`-attempt lockout, `30s` resend cooldown, session binding, fail-closed `503` in production if unconfigured).
+- **User ID Recovery Controls:** Self-hosted SVG CAPTCHA (glyphs drawn as strokes, never as text; single-use; `5`-minute TTL), identical responses and padded timing for unknown emails to prevent account enumeration, session-bound recovery state (no schema change), `5`-attempt code lockout, and no sign-in on recovery.
 - **SQL & Input Hardening:** Parameterized SQLite queries, strict identifier allowlists for sorting, text sanitization stripping HTML tags/control characters, prototype-key guards, spreadsheet CSV formula-injection neutralization (`csvCell()`), and rate limiting on `/api` and `/api/auth/*`.
 
 ---
@@ -80,6 +81,10 @@ See `.env.example` for defaults:
 ---
 
 ## Changelog
+
+### `v3.1.0`
+- **Black & Grey Liquid-Glass UI:** Replaced the light/dark ledger themes with one black-and-grey theme, liquid-glass buttons, a frosted mobile top bar and bottom nav that firm up on scroll, and scroll-triggered reveals for below-the-fold cards and rows (with a fade-only reduced-motion path).
+- **Forgot User ID:** New sign-in flow (`GET /api/auth/captcha`, `POST /api/auth/forgot-username/request`, `/verify`, `/cancel`) that checks an image CAPTCHA, emails a 6-digit code to the account's verified address, and shows the user ID only after the code is verified. Unknown emails get the same response, and recovery never signs the visitor in.
 
 ### `v3.0`
 - **Email OTP Authentication:** Required verified Email ID on account creation (`POST /api/auth/register` + `/api/auth/otp/verify`) and added 2-step 6-digit Email OTP verification on sign-in, backed by the `email_otps` SQLite challenge table (`10`-minute TTL, `5`-attempt lockout, `30s` resend cooldown, session binding).
