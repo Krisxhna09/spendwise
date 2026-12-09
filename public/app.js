@@ -2978,3 +2978,104 @@ bindEventListeners();
     setTopView('global-loader');
   }
 })();
+
+// ── Motion: scroll reveal, glass topbar, liquid-glass pointer light ─────────
+// Scroll-linked motion and liquid-glass pointer light.
+// Content is visible by default; only elements that start below the fold
+// are hidden, and only once this script is running.
+(() => {
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const REVEAL = '.stat-card, .budget-hero, .card, .tx-list-item, .review-row';
+  const root = document.documentElement;
+  const topbar = document.getElementById('topbar');
+
+  // ── Scroll position: drives topbar glass and ambient backdrop drift ──
+  let ticking = false;
+  let sweep = null;
+  const onScroll = () => {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(() => {
+      const y = window.scrollY;
+      if (!reduced.matches) root.style.setProperty('--scroll-y', String(Math.round(y)));
+      if (topbar) topbar.classList.toggle('is-scrolled', y > 4);
+      if (sweep) sweep();
+      ticking = false;
+    });
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+
+  // ── Reveal on scroll ──
+  if (!('IntersectionObserver' in window)) return;
+
+  const reveal = (els) => {
+    els
+      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+      .forEach((el, i) => {
+        io.unobserve(el);
+        el.style.setProperty('--rv-delay', `${Math.min(i, 5) * 55}ms`);
+        el.classList.add('rv-in');
+        const last = reduced.matches ? 'opacity' : 'transform';
+        const done = (ev) => {
+          if (ev.target !== el || ev.propertyName !== last) return;
+          el.removeEventListener('transitionend', done);
+          el.classList.remove('rv', 'rv-in');
+          el.style.removeProperty('--rv-delay');
+        };
+        el.addEventListener('transitionend', done);
+      });
+  };
+
+  const io = new IntersectionObserver((entries) => {
+    reveal(entries.filter(e => e.isIntersecting).map(e => e.target));
+  }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+
+  // A fast jump can carry an element from below the fold to above it without
+  // ever intersecting; release those so nothing stays hidden.
+  sweep = () => {
+    const passed = [...document.querySelectorAll('.rv:not(.rv-in)')]
+      .filter(el => el.getBoundingClientRect().bottom < 0);
+    if (passed.length) reveal(passed);
+  };
+
+  const seen = new WeakSet();
+  const scan = (scope) => {
+    const vh = window.innerHeight;
+    scope.querySelectorAll(REVEAL).forEach((el) => {
+      if (seen.has(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.height === 0) return; // hidden screen; rescanned when shown
+      seen.add(el);
+      if (r.top < vh * 0.92) return; // already on screen: leave it alone
+      el.classList.add('rv');
+      io.observe(el);
+    });
+  };
+
+  const content = document.getElementById('content');
+  if (!content) return;
+  let pending = false;
+  const schedule = () => {
+    if (pending) return;
+    pending = true;
+    setTimeout(() => { pending = false; scan(content); }, 0);
+  };
+  new MutationObserver(schedule).observe(content, {
+    childList: true, subtree: true, attributes: true, attributeFilter: ['class'],
+  });
+  const app = document.getElementById('app');
+  if (app) new MutationObserver(schedule).observe(app, { attributes: true, attributeFilter: ['style'] });
+  schedule();
+
+  // ── Glass caustic follows the pointer ──
+  const GLASS = '.btn-primary, .btn-ghost, .btn-icon, .btn-danger';
+  document.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const btn = e.target.closest && e.target.closest(GLASS);
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    btn.style.setProperty('--mx', `${e.clientX - r.left}px`);
+    btn.style.setProperty('--my', `${e.clientY - r.top}px`);
+  }, { passive: true });
+})();
