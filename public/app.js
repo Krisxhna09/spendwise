@@ -290,6 +290,7 @@ async function api(method, path, body) {
   const isAuthCredentialEndpoint =
     path === '/api/auth/login' ||
     path.startsWith('/api/auth/otp/') ||
+    path.startsWith('/api/auth/forgot-username/') ||
     path === '/api/auth/email/verify-otp';
 
   if (res.status === 401 && !isAuthCredentialEndpoint) {
@@ -460,7 +461,7 @@ function validateAuthField(inputId) {
       ? ''
       : 'User ID needs 3–30 letters, numbers or underscores.';
   }
-  if (inputId === 'reg-email' || inputId === 'bind-email') {
+  if (inputId === 'reg-email' || inputId === 'bind-email' || inputId === 'forgot-email') {
     const trimmed = val.trim().toLowerCase();
     return trimmed.length >= 3 && trimmed.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/.test(trimmed)
       ? ''
@@ -478,7 +479,7 @@ function validateAuthField(inputId) {
     }
     return '';
   }
-  if (inputId === 'otp-code') {
+  if (inputId === 'otp-code' || inputId === 'forgot-otp-code') {
     return /^\d{6}$/.test(val.trim())
       ? ''
       : 'Enter the 6-digit verification code from your email.';
@@ -493,7 +494,10 @@ function clearAllAuthErrors() {
   setAuthFieldError('reg-email', 'reg-email-err', '');
   setAuthFieldError('reg-pw', 'reg-pw-err', '');
   setAuthFieldError('otp-code', 'otp-code-err', '');
-  ['login-err', 'reg-err', 'otp-err'].forEach(id => {
+  setAuthFieldError('forgot-email', 'forgot-email-err', '');
+  setAuthFieldError('forgot-captcha', 'forgot-captcha-err', '');
+  setAuthFieldError('forgot-otp-code', 'forgot-otp-code-err', '');
+  ['login-err', 'reg-err', 'otp-err', 'forgot-err', 'forgot-otp-err'].forEach(id => {
     const el = document.getElementById(id);
     if (el) {
       el.classList.remove('show');
@@ -540,6 +544,9 @@ function switchAuthState(state, moveFocus = false) {
     ['login', 'auth-state-login', 'login-uid'],
     ['register', 'auth-state-register', 'reg-uid'],
     ['otp', 'auth-state-otp', 'otp-code'],
+    ['forgot', 'auth-state-forgot', 'forgot-email'],
+    ['forgot-otp', 'auth-state-forgot-otp', 'forgot-otp-code'],
+    ['forgot-done', 'auth-state-forgot-done', 'forgot-use-id'],
   ];
   for (const [name, secId] of states) {
     const el = document.getElementById(secId);
@@ -2505,6 +2512,130 @@ function showInAppAlert(type, title, msg) {
   banner.prepend(el);
 }
 
+// ── Forgot user ID (captcha → emailed code → show user ID) ───────────────────
+function refreshForgotCaptcha() {
+  const img = document.getElementById('forgot-captcha-img');
+  img.src = `/api/auth/captcha?t=${Date.now()}`;
+  document.getElementById('forgot-captcha').value = '';
+}
+
+function openForgotUserId() {
+  document.getElementById('forgot-email').value = '';
+  document.getElementById('forgot-otp-code').value = '';
+  refreshForgotCaptcha();
+  switchAuthState('forgot', true);
+}
+
+function leaveForgotUserId(prefillUserId) {
+  api('POST', '/api/auth/forgot-username/cancel').catch(() => {});
+  document.getElementById('forgot-result').textContent = '';
+  switchAuthState('login', false);
+  const uid = document.getElementById('login-uid');
+  if (prefillUserId) {
+    uid.value = prefillUserId;
+    document.getElementById('login-pw').focus();
+  } else {
+    uid.focus();
+  }
+}
+
+function showAuthFormError(id, msg) {
+  const el = document.getElementById(id);
+  el.textContent = msg;
+  el.classList.add('show');
+}
+
+function bindForgotUserId() {
+  document.getElementById('auth-forgot-uid').addEventListener('click', openForgotUserId);
+  document.getElementById('forgot-captcha-refresh').addEventListener('click', () => {
+    refreshForgotCaptcha();
+    document.getElementById('forgot-captcha').focus();
+  });
+  document.querySelectorAll('[data-forgot-back]').forEach(btn => {
+    btn.addEventListener('click', () => leaveForgotUserId());
+  });
+  document.getElementById('forgot-restart').addEventListener('click', () => {
+    api('POST', '/api/auth/forgot-username/cancel').catch(() => {});
+    const email = document.getElementById('forgot-email').value;
+    openForgotUserId();
+    document.getElementById('forgot-email').value = email;
+    document.getElementById('forgot-captcha').focus();
+  });
+  document.getElementById('forgot-use-id').addEventListener('click', () => {
+    leaveForgotUserId(document.getElementById('forgot-result').textContent);
+  });
+
+  document.getElementById('forgot-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    document.getElementById('forgot-err').classList.remove('show');
+    const emailErr = validateAuthField('forgot-email');
+    setAuthFieldError('forgot-email', 'forgot-email-err', emailErr);
+    const captcha = document.getElementById('forgot-captcha').value.replace(/\s+/g, '');
+    const captchaErr = captcha.length === 5 ? '' : 'Type the 5 characters shown in the image.';
+    setAuthFieldError('forgot-captcha', 'forgot-captcha-err', captchaErr);
+    if (emailErr || captchaErr) {
+      document.getElementById(emailErr ? 'forgot-email' : 'forgot-captcha').focus();
+      return;
+    }
+
+    const btn = document.getElementById('forgot-btn');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const res = await api('POST', '/api/auth/forgot-username/request', {
+        email: document.getElementById('forgot-email').value.trim(),
+        captcha,
+      });
+      document.getElementById('forgot-otp-subtitle').textContent =
+        `If ${res.maskedEmail || 'that email'} has a SpendWise account, we sent it a 6-digit code.`;
+      document.getElementById('forgot-otp-code').value = '';
+      switchAuthState('forgot-otp', true);
+    } catch (err) {
+      // Every captcha is single-use, so always show a fresh one after a failed try.
+      refreshForgotCaptcha();
+      if (err.status === 400 && /captcha/i.test(err.message)) {
+        setAuthFieldError('forgot-captcha', 'forgot-captcha-err', err.message);
+        document.getElementById('forgot-captcha').focus();
+      } else {
+        showAuthFormError('forgot-err', err.message);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+
+  document.getElementById('forgot-otp-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    document.getElementById('forgot-otp-err').classList.remove('show');
+    const codeErr = validateAuthField('forgot-otp-code');
+    setAuthFieldError('forgot-otp-code', 'forgot-otp-code-err', codeErr);
+    if (codeErr) {
+      document.getElementById('forgot-otp-code').focus();
+      return;
+    }
+
+    const btn = document.getElementById('forgot-otp-btn');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Verifying…';
+    try {
+      const res = await api('POST', '/api/auth/forgot-username/verify', {
+        code: document.getElementById('forgot-otp-code').value.trim(),
+      });
+      document.getElementById('forgot-result').textContent = res.userId;
+      document.getElementById('forgot-otp-code').value = '';
+      switchAuthState('forgot-done', true);
+    } catch (err) {
+      showAuthFormError('forgot-otp-err', err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+}
+
 // ── Modal Helpers ─────────────────────────────────────────────────────────────
 function openModal(id) {
   document.getElementById(id).classList.add('open');
@@ -2517,6 +2648,7 @@ function closeModal(id) {
 
 // ── Event Bindings (Strict CSP — Zero Inline Handlers) ────────────────────────
 function bindEventListeners() {
+  bindForgotUserId();
   // Auth state swaps (Log in <-> Create account <-> Email OTP)
   document.getElementById('auth-switch-register').addEventListener('click', () => switchAuthState('register', true));
   document.getElementById('auth-switch-login').addEventListener('click', () => switchAuthState('login', true));

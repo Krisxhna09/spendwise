@@ -240,6 +240,88 @@ function verifyOtpCodeHash(secret, challengeId, salt, code, expectedHex) {
   return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
 }
 
+// ── Self-hosted image CAPTCHA (glyphs drawn as jittered strokes, never as text) ─
+const CAPTCHA_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CAPTCHA_LENGTH = 5;
+const CAPTCHA_TTL_MS = 5 * 60 * 1000;
+const O_GLYPH = [[2, 0], [8, 0], [10, 2], [10, 12], [8, 14], [2, 14], [0, 12], [0, 2], [2, 0]];
+const P_GLYPH = [[0, 14], [0, 0], [7, 0], [10, 3], [10, 5], [7, 8], [0, 8]];
+const CAPTCHA_GLYPHS = {
+  A: [[[0, 14], [5, 0], [10, 14]], [[2, 9], [8, 9]]],
+  B: [[[0, 0], [0, 14], [7, 14], [10, 11], [10, 9], [7, 7], [0, 7]], [[0, 0], [6, 0], [9, 2], [9, 5], [6, 7]]],
+  C: [[[10, 2], [8, 0], [2, 0], [0, 2], [0, 12], [2, 14], [8, 14], [10, 12]]],
+  D: [[[0, 0], [0, 14], [6, 14], [10, 10], [10, 4], [6, 0], [0, 0]]],
+  E: [[[10, 0], [0, 0], [0, 14], [10, 14]], [[0, 7], [7, 7]]],
+  F: [[[10, 0], [0, 0], [0, 14]], [[0, 7], [7, 7]]],
+  G: [[[10, 2], [8, 0], [2, 0], [0, 2], [0, 12], [2, 14], [8, 14], [10, 12], [10, 8], [6, 8]]],
+  H: [[[0, 0], [0, 14]], [[10, 0], [10, 14]], [[0, 7], [10, 7]]],
+  J: [[[10, 0], [10, 11], [7, 14], [3, 14], [0, 11]]],
+  K: [[[0, 0], [0, 14]], [[10, 0], [0, 8]], [[3, 6], [10, 14]]],
+  L: [[[0, 0], [0, 14], [10, 14]]],
+  M: [[[0, 14], [0, 0], [5, 8], [10, 0], [10, 14]]],
+  N: [[[0, 14], [0, 0], [10, 14], [10, 0]]],
+  P: [P_GLYPH],
+  Q: [O_GLYPH, [[6, 10], [10, 14]]],
+  R: [P_GLYPH, [[5, 8], [10, 14]]],
+  S: [[[10, 2], [8, 0], [2, 0], [0, 2], [0, 5], [2, 7], [8, 7], [10, 9], [10, 12], [8, 14], [2, 14], [0, 12]]],
+  T: [[[0, 0], [10, 0]], [[5, 0], [5, 14]]],
+  U: [[[0, 0], [0, 12], [2, 14], [8, 14], [10, 12], [10, 0]]],
+  V: [[[0, 0], [5, 14], [10, 0]]],
+  W: [[[0, 0], [2, 14], [5, 6], [8, 14], [10, 0]]],
+  X: [[[0, 0], [10, 14]], [[10, 0], [0, 14]]],
+  Y: [[[0, 0], [5, 7], [10, 0]], [[5, 7], [5, 14]]],
+  Z: [[[0, 0], [10, 0], [0, 14], [10, 14]]],
+  2: [[[0, 3], [2, 0], [8, 0], [10, 3], [10, 5], [0, 14], [10, 14]]],
+  3: [[[0, 1], [2, 0], [8, 0], [10, 2], [10, 5], [7, 7], [10, 9], [10, 12], [8, 14], [2, 14], [0, 13]], [[3, 7], [7, 7]]],
+  4: [[[7, 14], [7, 0], [0, 10], [10, 10]]],
+  5: [[[10, 0], [0, 0], [0, 6], [7, 6], [10, 8], [10, 12], [8, 14], [2, 14], [0, 12]]],
+  6: [[[9, 1], [7, 0], [3, 0], [0, 3], [0, 12], [2, 14], [8, 14], [10, 12], [10, 9], [8, 7], [2, 7], [0, 9]]],
+  7: [[[0, 0], [10, 0], [4, 14]]],
+  8: [[[2, 7], [0, 5], [0, 2], [2, 0], [8, 0], [10, 2], [10, 5], [8, 7], [2, 7], [0, 9], [0, 12], [2, 14], [8, 14], [10, 12], [10, 9], [8, 7]]],
+  9: [[[10, 5], [8, 7], [2, 7], [0, 5], [0, 2], [2, 0], [8, 0], [10, 2], [10, 11], [7, 14], [3, 14], [1, 13]]],
+};
+
+function generateCaptchaText() {
+  let out = '';
+  for (let i = 0; i < CAPTCHA_LENGTH; i++) out += CAPTCHA_ALPHABET[crypto.randomInt(0, CAPTCHA_ALPHABET.length)];
+  return out;
+}
+
+function renderCaptchaSvg(text) {
+  const W = 220, H = 72;
+  const rnd = (min, max) => min + (crypto.randomInt(0, 10_000) / 10_000) * (max - min);
+  const f = (n) => n.toFixed(1);
+  const parts = [];
+  for (let i = 0; i < 5; i++) {
+    parts.push(`<path d="M${f(rnd(-10, 20))} ${f(rnd(5, H - 5))} C${f(rnd(40, 90))} ${f(rnd(-20, H + 20))} ${f(rnd(120, 180))} ${f(rnd(-20, H + 20))} ${f(rnd(200, W + 10))} ${f(rnd(5, H - 5))}" stroke="rgba(255,255,255,${f(rnd(0.12, 0.3))})" stroke-width="${f(rnd(1, 2.2))}" fill="none"/>`);
+  }
+  for (let i = 0; i < 40; i++) {
+    parts.push(`<circle cx="${f(rnd(0, W))}" cy="${f(rnd(0, H))}" r="${f(rnd(0.6, 1.8))}" fill="rgba(255,255,255,${f(rnd(0.1, 0.35))})"/>`);
+  }
+  const step = (W - 30) / text.length;
+  [...text].forEach((ch, i) => {
+    const scale = rnd(2.4, 2.9);
+    const cx = 15 + step * i + step / 2;
+    const cy = H / 2 + rnd(-6, 6);
+    const rot = rnd(-22, 22);
+    const skew = rnd(-12, 12);
+    const tone = Math.round(rnd(190, 245));
+    const paths = CAPTCHA_GLYPHS[ch].map((poly) => {
+      const pts = poly.map(([x, y]) => `${f(x - 5 + rnd(-0.7, 0.7))} ${f(y - 7 + rnd(-0.7, 0.7))}`);
+      return `M${pts.join(' L')}`;
+    }).join(' ');
+    parts.push(
+      `<path transform="translate(${f(cx)} ${f(cy)}) rotate(${f(rot)}) skewX(${f(skew)}) scale(${f(scale)})" d="${paths}" ` +
+      `stroke="rgb(${tone},${tone},${tone})" stroke-width="${f(2.5 / scale)}" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`
+    );
+  });
+  for (let i = 0; i < 2; i++) {
+    parts.push(`<path d="M0 ${f(rnd(15, H - 15))} Q${f(W / 2)} ${f(rnd(-10, H + 10))} ${W} ${f(rnd(15, H - 15))}" stroke="rgba(255,255,255,0.35)" stroke-width="1.4" fill="none"/>`);
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">` +
+    `<rect width="${W}" height="${H}" fill="#161616"/>${parts.join('')}</svg>`;
+}
+
 /** Required password rule: English letters & digits only, 8–72 chars (no spaces/special chars). */
 function validatePassword(s) {
   return typeof s === 'string' && /^[a-zA-Z0-9]{8,72}$/.test(s);
@@ -861,6 +943,8 @@ function createApp(options = {}) {
     app.use('/api/auth/email/request-otp', authLimiter);
     app.use('/api/auth/email/verify-otp', authLimiter);
     app.use('/api/auth/account', authLimiter);
+    app.use('/api/auth/forgot-username/request', authLimiter);
+    app.use('/api/auth/forgot-username/verify', authLimiter);
   }
 
   let cachedSmtpTransport = null;
@@ -891,7 +975,9 @@ function createApp(options = {}) {
       ? 'Confirm your email address'
       : purpose === 'bind_email'
         ? 'Confirm your email address'
-        : 'Sign-in verification';
+        : purpose === 'recover_username'
+          ? 'Recover your user ID'
+          : 'Sign-in verification';
     const subject = `SpendWise — ${purposeText}`;
     const text = [
       `Your SpendWise 6-digit verification code is: ${code}`,
@@ -1437,6 +1523,120 @@ function createApp(options = {}) {
     } else {
       res.json({ ok: true });
     }
+  });
+
+  // ── Forgot user ID: CAPTCHA → emailed code → reveal user ID ──────────────
+  // Recovery state lives only in the server-side session (no schema change).
+  // Responses are identical whether or not the email belongs to an account.
+  app.get('/api/auth/captcha', (req, res) => {
+    const text = generateCaptchaText();
+    req.session.forgotCaptcha = { text, expiresAt: Date.now() + CAPTCHA_TTL_MS };
+    req.session.save((saveErr) => {
+      if (saveErr) return res.status(500).json({ error: 'Could not create a captcha. Please try again.' });
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(renderCaptchaSvg(text));
+    });
+  });
+
+  app.post('/api/auth/forgot-username/request', async (req, res) => {
+    try {
+      const email = normalizeEmailInput(req.body?.email);
+      const answer = sanitize(req.body?.captcha, 16).replace(/\s+/g, '').toUpperCase();
+      const captcha = req.session?.forgotCaptcha;
+      if (req.session) delete req.session.forgotCaptcha; // single use, right or wrong
+
+      if (!captcha || Date.now() > captcha.expiresAt) {
+        return res.status(400).json({ error: 'That captcha expired. Try the new one.', captchaFailed: true });
+      }
+      const a = Buffer.from(answer);
+      const b = Buffer.from(captcha.text);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        logEvent('warn', 'auth.recover.captcha_failed', { ip: getClientIp(req) });
+        return res.status(400).json({ error: "The captcha didn't match. Try the new one.", captchaFailed: true });
+      }
+      if (!validateEmail(email)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' });
+      }
+
+      const user = db.prepare(
+        'SELECT id, user_id, email FROM users WHERE email = ? COLLATE NOCASE AND email_verified = 1'
+      ).get(email);
+
+      const challengeId = crypto.randomUUID();
+      const code = generateOtpCode();
+      const salt = crypto.randomBytes(16).toString('hex');
+      const now = Date.now();
+
+      if (user) {
+        await sendOtpEmail({ to: user.email, code, purpose: 'recover_username', userId: 'your SpendWise account' });
+        logEvent('info', 'auth.recover.otp_sent', { userPk: Number(user.id), ip: getClientIp(req) });
+      } else {
+        // Roughly match the email round-trip so response timing doesn't reveal accounts.
+        await new Promise((resolve) => setTimeout(resolve, 250 + crypto.randomInt(0, 600)));
+        logEvent('info', 'auth.recover.no_account', { ip: getClientIp(req) });
+      }
+
+      req.session.usernameRecovery = {
+        challengeId,
+        userPk: user ? Number(user.id) : null,
+        salt,
+        codeHash: hashOtpCode(sessionSecret, challengeId, salt, code),
+        attempts: 0,
+        expiresAt: now + OTP_TTL_MS,
+      };
+      req.session.save((saveErr) => {
+        if (saveErr) return res.status(500).json({ error: 'Could not start verification session.' });
+        res.status(202).json({
+          ok: true,
+          maskedEmail: maskEmail(email),
+          expiresInSec: Math.round(OTP_TTL_MS / 1000),
+        });
+      });
+    } catch (e) {
+      logEvent('error', 'auth.recover.error', { message: e.message, ip: getClientIp(req) });
+      res.status(e.status || 500).json({ error: e.status ? e.message : 'Server error. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/forgot-username/verify', (req, res) => {
+    const code = sanitize(req.body?.code, 16);
+    const rec = req.session?.usernameRecovery;
+    if (!rec) {
+      return res.status(401).json({ error: 'Verification session expired. Please start again.' });
+    }
+    if (!/^\d{6}$/.test(code)) {
+      return res.status(400).json({ error: 'Enter the 6-digit verification code from your email.' });
+    }
+    if (Date.now() > rec.expiresAt) {
+      delete req.session.usernameRecovery;
+      return req.session.save(() => res.status(400).json({ error: 'That verification code expired. Please start again.' }));
+    }
+
+    const user = rec.userPk ? db.prepare('SELECT user_id FROM users WHERE id = ?').get(rec.userPk) : null;
+    const ok = verifyOtpCodeHash(sessionSecret, rec.challengeId, rec.salt, code, rec.codeHash);
+    if (!ok || !user) {
+      rec.attempts += 1;
+      if (rec.attempts >= OTP_MAX_ATTEMPTS) {
+        delete req.session.usernameRecovery;
+        logEvent('warn', 'auth.recover.max_attempts', { ip: getClientIp(req) });
+        return req.session.save(() => res.status(429).json({ error: 'Too many wrong codes entered. Please start again.' }));
+      }
+      return req.session.save(() => res.status(401).json({ error: "That code doesn't match. Check it and try again." }));
+    }
+
+    delete req.session.usernameRecovery;
+    logEvent('info', 'auth.recover.success', { userPk: rec.userPk, ip: getClientIp(req) });
+    req.session.save(() => res.json({ ok: true, userId: user.user_id }));
+  });
+
+  app.post('/api/auth/forgot-username/cancel', (req, res) => {
+    if (req.session) {
+      delete req.session.usernameRecovery;
+      delete req.session.forgotCaptcha;
+      return req.session.save(() => res.json({ ok: true }));
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/email/request-otp', requireAuth, requireCsrf, async (req, res) => {

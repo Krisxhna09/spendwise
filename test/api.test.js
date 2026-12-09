@@ -1009,3 +1009,97 @@ test('parseSenderAddress and Brevo HTTPS API dispatch format OTP payloads cleanl
     fs.rmSync(brevoDir, { recursive: true, force: true });
   }
 });
+
+// ── Forgot user ID: captcha → emailed code → reveal ────────────────────────────
+function sessionData(client) {
+  const raw = decodeURIComponent(client.cookie.split('=')[1] || '');
+  const sid = raw.replace(/^s:/, '').split('.')[0];
+  const row = db.prepare('SELECT sess FROM sessions WHERE sid = ?').get(sid);
+  return row ? JSON.parse(row.sess) : {};
+}
+
+async function solveCaptcha(client) {
+  const img = await client.req('GET', '/api/auth/captcha');
+  assert.equal(img.status, 200);
+  assert.match(img.headers.get('content-type'), /image\/svg\+xml/);
+  assert.equal(img.headers.get('cache-control'), 'no-store');
+  const answer = sessionData(client).forgotCaptcha.text;
+  assert.match(answer, /^[A-Z2-9]{5}$/);
+  assert.equal(img.raw.includes(answer), false, 'captcha answer must not appear in the SVG source');
+  assert.equal(/<text\b/i.test(img.raw), false, 'captcha must not use SVG text elements');
+  return { img, answer };
+}
+
+test('forgot user ID requires a single-use captcha, emails a code, and reveals the user ID only after verification', async () => {
+  const owner = new TestClient(baseUrl, sentEmails);
+  const reg = await owner.registerWithOtp('recover_me', 'recover.me@example.test', 'Recover2026pass');
+  assert.equal(reg.step2.status, 201);
+
+  const c = new TestClient(baseUrl, sentEmails);
+
+  // No captcha issued yet
+  let r = await c.req('POST', '/api/auth/forgot-username/request', { email: 'recover.me@example.test', captcha: 'ABCDE' });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.captchaFailed, true);
+
+  // Wrong captcha is rejected and burns the captcha
+  let { answer } = await solveCaptcha(c);
+  const wrong = answer[0] === 'A' ? 'B' + answer.slice(1) : 'A' + answer.slice(1);
+  r = await c.req('POST', '/api/auth/forgot-username/request', { email: 'recover.me@example.test', captcha: wrong });
+  assert.equal(r.status, 400);
+  assert.equal(r.body.captchaFailed, true);
+  r = await c.req('POST', '/api/auth/forgot-username/request', { email: 'recover.me@example.test', captcha: answer });
+  assert.equal(r.status, 400, 'a captcha cannot be reused after a failed attempt');
+
+  // Correct captcha (case-insensitive) sends a code to the account email
+  ({ answer } = await solveCaptcha(c));
+  const before = sentEmails.length;
+  r = await c.req('POST', '/api/auth/forgot-username/request', { email: 'RECOVER.ME@example.test', captcha: answer.toLowerCase() });
+  assert.equal(r.status, 202);
+  assert.equal(r.body.ok, true);
+  assert.equal(r.body.userId, undefined, 'user ID must not be revealed before verification');
+  assert.equal(sentEmails.length, before + 1);
+  const mail = sentEmails[sentEmails.length - 1];
+  assert.equal(mail.to, 'recover.me@example.test');
+  assert.equal(mail.purpose, 'recover_username');
+  assert.match(mail.subject, /Recover your user ID/);
+  assert.equal(mail.text.includes('recover_me'), false, 'the email itself does not include the user ID');
+
+  // Wrong code, then right code reveals the user ID once
+  r = await c.req('POST', '/api/auth/forgot-username/verify', { code: mail.code === '000000' ? '111111' : '000000' });
+  assert.equal(r.status, 401);
+  r = await c.req('POST', '/api/auth/forgot-username/verify', { code: mail.code });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.userId, 'recover_me');
+  r = await c.req('POST', '/api/auth/forgot-username/verify', { code: mail.code });
+  assert.equal(r.status, 401, 'a recovery code cannot be reused');
+
+  // Recovery never signs the visitor in
+  r = await c.req('GET', '/api/auth/me');
+  assert.equal(r.body.authenticated, false);
+});
+
+test('forgot user ID does not reveal whether an email has an account and locks out after 5 wrong codes', async () => {
+  const c = new TestClient(baseUrl, sentEmails);
+  let { answer } = await solveCaptcha(c);
+  const before = sentEmails.length;
+  let r = await c.req('POST', '/api/auth/forgot-username/request', { email: 'nobody@example.test', captcha: answer });
+  assert.equal(r.status, 202, 'unknown emails get the same response as known ones');
+  assert.deepEqual(Object.keys(r.body).sort(), ['expiresInSec', 'maskedEmail', 'ok']);
+  assert.equal(sentEmails.length, before, 'no email is sent for an unknown address');
+
+  for (let i = 0; i < 4; i++) {
+    r = await c.req('POST', '/api/auth/forgot-username/verify', { code: String(100000 + i) });
+    assert.equal(r.status, 401);
+  }
+  r = await c.req('POST', '/api/auth/forgot-username/verify', { code: '999999' });
+  assert.equal(r.status, 429);
+  r = await c.req('POST', '/api/auth/forgot-username/verify', { code: '999999' });
+  assert.equal(r.status, 401);
+
+  // Invalid email after a correct captcha
+  ({ answer } = await solveCaptcha(c));
+  r = await c.req('POST', '/api/auth/forgot-username/request', { email: 'not-an-email', captcha: answer });
+  assert.equal(r.status, 400);
+  assert.notEqual(r.body.captchaFailed, true);
+});

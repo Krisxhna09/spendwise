@@ -232,6 +232,18 @@
       text-decoration: underline;
     }
     .auth-link-btn:hover { text-decoration: none; }
+    .auth-forgot-row { text-align: right; margin-top: 10px; }
+    .captcha-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+    .captcha-img {
+      display: block; width: 220px; max-width: 100%; height: auto; aspect-ratio: 220 / 72;
+      border: 1px solid var(--line); border-radius: var(--rs); background: #161616;
+    }
+    .recovered-id {
+      font-size: 22px; font-weight: 600; letter-spacing: 0.01em; color: var(--ink);
+      background: var(--bg); border: 1px solid var(--line); border-radius: var(--rs);
+      padding: 14px 16px; margin-bottom: 18px; text-align: center; word-break: break-all;
+      user-select: all;
+    }
     .field-error {
       font-size: 12px;
       line-height: 1.4;
@@ -1235,6 +1247,7 @@
           <div class="err-msg" id="login-err" style="margin-bottom:16px;" role="status" aria-live="polite"></div>
           <button type="submit" class="btn btn-primary" id="login-btn" style="width:100%;min-height:44px;">Log in</button>
         </form>
+        <div class="auth-forgot-row"><button type="button" class="auth-link-btn" id="auth-forgot-uid">Forgot user ID?</button></div>
         <div class="auth-escape">New here? <button type="button" class="auth-link-btn" id="auth-switch-register">Create an account</button></div>
       </section>
 
@@ -1290,6 +1303,60 @@
             <button type="button" class="auth-link-btn" id="otp-back-btn">Use a different account</button>
           </div>
         </div>
+      </section>
+
+      <!-- Forgot user ID: step 1 (email + captcha) -->
+      <section id="auth-state-forgot" hidden>
+        <h1 class="auth-title">Find your user ID</h1>
+        <p class="auth-subtitle">Enter the email on your account. If it matches, we'll send a 6-digit code to it.</p>
+        <form id="forgot-form" novalidate>
+          <div class="field-group" style="margin-bottom:16px;">
+            <label class="field-label" for="forgot-email">Email ID</label>
+            <input class="field-input" type="email" id="forgot-email" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="254" aria-describedby="forgot-email-err" required/>
+            <div class="field-error" id="forgot-email-err" role="alert"></div>
+          </div>
+          <div class="field-group" style="margin-bottom:18px;">
+            <label class="field-label" for="forgot-captcha">Type the characters in the image</label>
+            <div class="captcha-row">
+              <img id="forgot-captcha-img" class="captcha-img" width="220" height="72" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='72'%3E%3Crect width='220' height='72' fill='%23161616'/%3E%3C/svg%3E" alt="Captcha image with 5 distorted letters and numbers"/>
+              <button type="button" class="btn btn-ghost btn-sm" id="forgot-captcha-refresh" aria-label="Show a different captcha image">New image</button>
+            </div>
+            <input class="field-input" type="text" id="forgot-captcha" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="8" aria-describedby="forgot-captcha-hint forgot-captcha-err" style="letter-spacing:0.18em;font-weight:600;text-transform:uppercase;" required/>
+            <div class="field-hint" id="forgot-captcha-hint">5 characters. Not case-sensitive.</div>
+            <div class="field-error" id="forgot-captcha-err" role="alert"></div>
+          </div>
+          <div class="err-msg" id="forgot-err" style="margin-bottom:16px;" role="status" aria-live="polite"></div>
+          <button type="submit" class="btn btn-primary" id="forgot-btn" style="width:100%;min-height:44px;">Send code</button>
+        </form>
+        <div class="auth-escape"><button type="button" class="auth-link-btn" data-forgot-back>Back to log in</button></div>
+      </section>
+
+      <!-- Forgot user ID: step 2 (email code) -->
+      <section id="auth-state-forgot-otp" hidden>
+        <h1 class="auth-title">Check your email</h1>
+        <p class="auth-subtitle" id="forgot-otp-subtitle">If that email has an account, we sent it a 6-digit code.</p>
+        <form id="forgot-otp-form" novalidate>
+          <div class="field-group" style="margin-bottom:16px;">
+            <label class="field-label" for="forgot-otp-code">Verification code</label>
+            <input class="field-input num" type="text" id="forgot-otp-code" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" aria-describedby="forgot-otp-hint forgot-otp-code-err" style="letter-spacing:0.18em;font-weight:600;" required/>
+            <div class="field-hint" id="forgot-otp-hint">6 digits · expires in 10 minutes.</div>
+            <div class="field-error" id="forgot-otp-code-err" role="alert"></div>
+          </div>
+          <div class="err-msg" id="forgot-otp-err" style="margin-bottom:16px;" role="status" aria-live="polite"></div>
+          <button type="submit" class="btn btn-primary" id="forgot-otp-btn" style="width:100%;min-height:44px;">Verify &amp; show user ID</button>
+        </form>
+        <div class="auth-escape">
+          Didn't get a code? <button type="button" class="auth-link-btn" id="forgot-restart">Start again</button>
+          <div style="margin-top:8px;"><button type="button" class="auth-link-btn" data-forgot-back>Back to log in</button></div>
+        </div>
+      </section>
+
+      <!-- Forgot user ID: step 3 (result) -->
+      <section id="auth-state-forgot-done" hidden>
+        <h1 class="auth-title">Here's your user ID</h1>
+        <p class="auth-subtitle">Use it with your password to log in.</p>
+        <div class="recovered-id" id="forgot-result" aria-live="polite"></div>
+        <button type="button" class="btn btn-primary" id="forgot-use-id" style="width:100%;min-height:44px;">Log in with this user ID</button>
       </section>
     </main>
   </div>
